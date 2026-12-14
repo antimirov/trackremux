@@ -1,3 +1,4 @@
+import copy
 import re
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -136,17 +137,67 @@ class BatchDetector:
                     # We might fail regex if it's just "01.mkv"
                     fallback_group.files.append(f)
 
-            # Add valid groups
+            # Add valid groups (>= 2 files only, matching contract)
             for bg in series_groups.values():
-                if bg.count >= 1:
+                if bg.count >= 2:
                     batches.append(bg)
 
-            # Evaluate remaining files for generic batching if they share a structure.
-            if fallback_group.count >= 1:
-                if fallback_group.count == 1:
-                    fallback_group.name = fallback_group.files[0].filename
-                else:
-                    fallback_group.name = f"Generic Batch ({fallback_group.count})"
+            # Evaluate remaining files for generic batching if >= 2 share a structure.
+            if fallback_group.count >= 2:
+                fallback_group.name = f"Generic Batch ({fallback_group.count})"
                 batches.append(fallback_group)
 
         return batches
+
+    @staticmethod
+    def apply_template(template_media: MediaFile, target_file: MediaFile) -> None:
+        """
+        Apply track selection, ordering, language edits, and external/donor tracks
+        from template_media onto target_file without clobbering target stream stats tags.
+        """
+        tmpl_internal = [t for t in template_media.tracks if t.source_path is None]
+        tmpl_external = [t for t in template_media.tracks if t.source_path is not None and t.enabled]
+
+        tmpl_by_type = {
+            "video": [t for t in tmpl_internal if t.codec_type == "video"],
+            "audio": [t for t in tmpl_internal if t.codec_type == "audio"],
+            "subtitle": [t for t in tmpl_internal if t.codec_type == "subtitle"],
+        }
+        target_by_type = {
+            "video": [t for t in target_file.tracks if t.codec_type == "video"],
+            "audio": [t for t in target_file.tracks if t.codec_type == "audio"],
+            "subtitle": [t for t in target_file.tracks if t.codec_type == "subtitle"],
+        }
+
+        tmpl_logical_pos = {}
+        for ctype, tracks in tmpl_by_type.items():
+            for i, t in enumerate(tracks):
+                tmpl_logical_pos[id(t)] = (ctype, i)
+
+        new_tracks = []
+        used_target_ids = set()
+        for tmpl in tmpl_internal:
+            ctype, pos = tmpl_logical_pos[id(tmpl)]
+            target_typed_list = target_by_type.get(ctype, [])
+            if pos < len(target_typed_list):
+                t_track = target_typed_list[pos]
+                t_track.enabled = tmpl.enabled
+                t_track.language = tmpl.language
+                new_tracks.append(t_track)
+                used_target_ids.add(id(t_track))
+
+        # Preserve any unmatched target tracks or fall back if layout differed
+        if len(new_tracks) == len(target_file.tracks):
+            reordered = new_tracks
+        else:
+            reordered = list(target_file.tracks)
+            for i, t_track in enumerate(reordered):
+                if i < len(tmpl_internal):
+                    tmpl = tmpl_internal[i]
+                    t_track.enabled = tmpl.enabled
+                    t_track.language = tmpl.language
+
+        for ext_tmpl in tmpl_external:
+            reordered.append(copy.deepcopy(ext_tmpl))
+
+        target_file.tracks = reordered

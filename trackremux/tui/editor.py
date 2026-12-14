@@ -3,6 +3,7 @@ import os
 import threading
 
 
+from ..core.batch import BatchDetector
 from ..core.converter import MediaConverter
 from ..core.donor import DonorAligner
 from ..core.languages import LANGUAGE_MAP
@@ -44,7 +45,8 @@ from .constants import (
 )
 from .formatters import format_duration, format_size
 from .help import HelpView
-from .progress import ProgressView
+from .progress import ProgressView, resolve_output_path
+from .ui_helpers import clamp_modal, safe_addstr
 
 
 class TrackEditor:
@@ -126,6 +128,9 @@ class TrackEditor:
         # Protect media_file.tracks between _background_init thread and main UI thread
         self._tracks_lock = threading.RLock()
         self._user_modified = False
+        self._preview_gen = 0
+        self._cached_output_mode = None
+        self._cached_output_size_mb = None
 
         # Check profile match for [A] hint (computed once on open)
         self._profile_candidates = self.app.config.matches(self.media_file)
@@ -138,8 +143,10 @@ class TrackEditor:
         self._init_done = False
         threading.Thread(target=self._background_init, daemon=True).start()
 
-        # Show initial conditioning status if active
-        if self.app.settings.convert_audio:
+        # Show config parse warning or initial conditioning status if active
+        if getattr(self.app.config, "load_error", None):
+            self.status_message = " ⚠ config.toml parse error — using defaults "
+        elif self.app.settings.convert_audio:
             self.status_message = " HD Audio Conditioning (THD/DTS → EAC3/AC3) "
 
     def _guess_language(self, path):
@@ -217,12 +224,26 @@ class TrackEditor:
         self._scan_external_tracks()
         if not self._user_modified:
             self._recognize_existing_output()
+        self._refresh_output_status()
 
         # Sync the baseline state only if the user hasn't edited tracks yet
         with self._tracks_lock:
             if not self._user_modified:
                 self.commit_changes()
         self._init_done = True
+
+    def _refresh_output_status(self):
+        """Cache target output size for the active OutputMode off the draw hot path."""
+        mode = self.app.settings.output_mode
+        resolved = resolve_output_path(self.media_file, mode)
+        size_mb = None
+        try:
+            if mode != OutputMode.OVERWRITE and os.path.exists(resolved):
+                size_mb = os.path.getsize(resolved) / 1024 / 1024
+        except OSError:
+            size_mb = None
+        self._cached_output_mode = mode
+        self._cached_output_size_mb = size_mb
 
     def _scan_external_tracks(self):
         """Scans the directory RECURSIVELY for sibling audio and subtitle files and adds them."""
@@ -499,7 +520,7 @@ class TrackEditor:
 
         # Header
         self.app.stdscr.attron(curses.color_pair(1) | curses.A_BOLD)
-        self.app.stdscr.addstr(0, 0, " " * width)  # Clear the line
+        safe_addstr(self.app.stdscr, 0, 0, " " * width)
 
         if self.batch_group:
             label = " BATCH EDITING: "
@@ -512,21 +533,21 @@ class TrackEditor:
 
         if full_header_len < width - 20:
             start_x = (width - full_header_len) // 2
-            self.app.stdscr.addstr(0, start_x, label, curses.color_pair(1) | curses.A_BOLD)
-            self.app.stdscr.addstr(0, start_x + len(label), fname, curses.A_DIM)
+            safe_addstr(self.app.stdscr, 0, start_x, label, curses.color_pair(1) | curses.A_BOLD)
+            safe_addstr(self.app.stdscr, 0, start_x + len(label), fname, curses.A_DIM)
 
         self.app.stdscr.attroff(curses.color_pair(1) | curses.A_BOLD)
 
         # File Info & Output Info
         base_name = os.path.splitext(self.media_file.filename)[0]
         mode = self.app.settings.output_mode
-        if mode == OutputMode.LOCAL:
-            output_name = f"converted_{base_name}.mkv"
-        elif mode == OutputMode.REMOTE:
+        if self._cached_output_mode != mode:
+            self._refresh_output_status()
+
+        if mode in (OutputMode.LOCAL, OutputMode.REMOTE):
             output_name = f"converted_{base_name}.mkv"
         else:  # OVERWRITE
             output_name = self.media_file.filename
-        existing_exists = os.path.exists(output_name)
 
         est_size_mb = MediaConverter.estimate_output_size(
             self.media_file, convert_audio=self.app.settings.convert_audio
@@ -536,17 +557,16 @@ class TrackEditor:
             f" Output: {mode_tag}{output_name} | Est. file size: {format_size(est_size_mb)}"
         )
 
-        if existing_exists:
-            actual_size_mb = os.path.getsize(output_name) / 1024 / 1024
-            target_info += f" (Actual: {format_size(actual_size_mb)})"
+        if self._cached_output_size_mb is not None:
+            target_info += f" (Actual: {format_size(self._cached_output_size_mb)})"
 
         dur_str = format_duration(self.media_file.duration)
         size_str = format_size(self.media_file.size_bytes / 1024 / 1024)
         info = f" Duration: {dur_str} | Size: {size_str} "
-        self.app.stdscr.addstr(1, 0, info.center(width), curses.color_pair(2))
+        safe_addstr(self.app.stdscr, 1, 0, info.center(width), curses.color_pair(2))
 
-        self.app.stdscr.addstr(
-            2, 0, target_info.center(width), curses.color_pair(3) | curses.A_BOLD
+        safe_addstr(
+            self.app.stdscr, 2, 0, target_info.center(width), curses.color_pair(3) | curses.A_BOLD
         )
 
         # Queue Status Override
@@ -558,19 +578,19 @@ class TrackEditor:
                         pct = self.app.queue_worker.percent
                         queue_banner = f" ⚙ BACKGROUND PROCESSING: {pct}% "
                     else:
-                        queue_banner = f" ⏳ BACKGROUND PENDING "
+                        queue_banner = " ⏳ BACKGROUND PENDING "
                     break
 
         # Status Message or Queue Banner
         if queue_banner:
-            self.app.stdscr.addstr(3, 0, queue_banner.center(width), curses.color_pair(3) | curses.A_REVERSE | curses.A_BOLD)
+            safe_addstr(self.app.stdscr, 3, 0, queue_banner.center(width), curses.color_pair(3) | curses.A_REVERSE | curses.A_BOLD)
             if self.status_message:
-                self.app.stdscr.addstr(4, 0, self.status_message.center(width), curses.color_pair(3))
+                safe_addstr(self.app.stdscr, 4, 0, self.status_message.center(width), curses.color_pair(3))
         elif self.status_message:
-            self.app.stdscr.addstr(3, 0, self.status_message.center(width), curses.color_pair(3))
+            safe_addstr(self.app.stdscr, 3, 0, self.status_message.center(width), curses.color_pair(3))
 
         # Tracks List
-        list_height = height - TRACK_EDITOR_INFO_HEIGHT
+        list_height = max(1, height - TRACK_EDITOR_INFO_HEIGHT)
         with self._tracks_lock:
             tracks = list(self.media_file.tracks)
 
@@ -591,7 +611,6 @@ class TrackEditor:
             check = "[X]" if track.enabled else "[ ]"
             prefix = "> " if idx == self.selected_idx else "  "
 
-            # Per-track size estimation
             track_size_str = ""
             if track.bit_rate:
                 size_mb = (track.bit_rate * self.media_file.duration) / 8 / 1024 / 1024
@@ -601,16 +620,10 @@ class TrackEditor:
             source_tag = ""
             if track.source_path:
                 short_name = self._get_short_source_name(track.source_path)
-                # Ensure there is a separator before the external source tag
                 source_tag = f" | [EXT: {short_name} #{track.index}]"
-
-            # Truncate source tag if too long?
-            # Max width logic?
-            # For now, let it be.
 
             display_info = track.display_info
 
-            # Give visual feedback showing the actual target codec from the fallback chain
             if (
                 self.app.settings.convert_audio
                 and track.enabled
@@ -619,20 +632,18 @@ class TrackEditor:
             ):
                 chain = MediaConverter.get_audio_fallback_chain(track)
                 target_label = chain[0]["label"] if chain else "AC3"
-                # Append the target codec cleanly to the end of the track info
                 display_info += f"  [→ {target_label}]"
-
 
             line = f"{prefix}{check} Stream #{idx}: {track.codec_type.upper():<10} {track_size_str:>11}{source_tag} | {display_info}"
 
             if idx == self.selected_idx:
                 attr = curses.color_pair(5)
             elif track.codec_type == "video":
-                attr = curses.color_pair(1)  # Highlight video tracks in Cyan
+                attr = curses.color_pair(1)
             elif not track.enabled:
-                attr = curses.A_DIM  # Dim disabled tracks
+                attr = curses.A_DIM
 
-            self.app.stdscr.addstr(i + TRACK_LIST_Y_OFFSET, 0, line[:width].ljust(width), attr)
+            safe_addstr(self.app.stdscr, i + TRACK_LIST_Y_OFFSET, 0, line[:width].ljust(width), attr)
 
         # Profile hint row (row height-2)
         if (
@@ -646,28 +657,14 @@ class TrackEditor:
             if self.app.config.discard_langs:
                 parts.append("drop: " + ", ".join(self.app.config.discard_langs))
             hint = f" [A] Apply profile ({' | '.join(parts)}) "
-            self.app.stdscr.addstr(
-                height - 2, 0, hint.center(width)[: width - 1], curses.color_pair(2)
+            safe_addstr(
+                self.app.stdscr, height - 2, 0, hint.center(width), curses.color_pair(2)
             )
 
         # Footer
-        mouse_status = "APP" if self.app.mouse_enabled else "TERM"
-        audio_tag = "DTS>AC3:On" if self.app.settings.convert_audio else "DTS>AC3:Off"
-        quit_label = "Back" if self.back_view else "Quit"
-
-        if width < 110:
-            footer = (
-                f" [SPC] Tgl | [ENT] Play | [L] Lang | [S+↑/↓] Move"
-                f" | [C] {audio_tag} | [D] Donor | [S] Save | [P] Prof | [M] {mouse_status} | [Q] {quit_label} "
-            )
-        else:
-            footer = (
-                f" [SPACE] Toggle | [ENTER] Play | [L] Lang | [Shift+↑/↓] Reorder"
-                f" | [C] {audio_tag} | [D] Donor | [?] Help | [S] Save | [P] Profile | [M] Mouse:{mouse_status} | [Q/ESC] {quit_label} "
-            )
-
-        self.app.stdscr.addstr(
-            height - 1, 0, footer.center(width)[: width - 1], curses.color_pair(3)
+        footer = self._build_footer(width)
+        safe_addstr(
+            self.app.stdscr, height - 1, 0, footer.center(max(1, width - 1)), curses.color_pair(3)
         )
 
         # Output Mode Dialog Overlay
@@ -692,20 +689,17 @@ class TrackEditor:
 
         # Confirmation Overlay
         if self.confirming_exit:
-            mw = 50
-            mh = 7
-            my = (height - mh) // 2
-            mx = (width - mw) // 2
+            mw, mh, my, mx = clamp_modal(height, width, 50, 7)
             for r in range(mh):
-                self.app.stdscr.addstr(my + r, mx, " " * mw, curses.color_pair(3))
+                safe_addstr(self.app.stdscr, my + r, mx, " " * mw, curses.color_pair(3))
 
             msg = " UNSAVED CHANGES DETECTED "
-            self.app.stdscr.addstr(
-                my + 1, mx + (mw - len(msg)) // 2, msg, curses.color_pair(3) | curses.A_BOLD
+            safe_addstr(
+                self.app.stdscr, my + 1, mx + max(0, (mw - len(msg)) // 2), msg[:mw], curses.color_pair(3) | curses.A_BOLD
             )
 
             opts = " [S]ave & Start   [Y] Save & Back   [N] Discard "
-            self.app.stdscr.addstr(my + 4, mx + (mw - len(opts)) // 2, opts, curses.color_pair(5))
+            safe_addstr(self.app.stdscr, my + min(4, mh - 1), mx + max(0, (mw - len(opts)) // 2), opts[:mw], curses.color_pair(5))
 
         # Active Background Tasks Quit Confirmation Overlay
         if self.confirming_quit:
@@ -713,51 +707,56 @@ class TrackEditor:
             msg1 = f" You have {count} active task(s) in the background queue. "
             msg2 = " Quitting will pause them. Resume next time? "
             msg3 = " [Y] Quit / [N] Cancel "
-            mw = max(len(msg1), len(msg2), len(msg3)) + 4
-            mh = 5
-            my = height // 2 - mh // 2
-            mx = width // 2 - mw // 2
+            mw, mh, my, mx = clamp_modal(height, width, max(len(msg1), len(msg2), len(msg3)) + 4, 5)
             for r in range(mh):
-                self.app.stdscr.addstr(my + r, mx, " " * mw, curses.color_pair(3))
-            self.app.stdscr.addstr(my + 1, mx + (mw - len(msg1)) // 2, msg1, curses.color_pair(3) | curses.A_BOLD)
-            self.app.stdscr.addstr(my + 2, mx + (mw - len(msg2)) // 2, msg2, curses.color_pair(3))
-            self.app.stdscr.addstr(my + 3, mx + (mw - len(msg3)) // 2, msg3, curses.color_pair(3) | curses.A_BOLD)
+                safe_addstr(self.app.stdscr, my + r, mx, " " * mw, curses.color_pair(3))
+            safe_addstr(self.app.stdscr, my + 1, mx + max(0, (mw - len(msg1)) // 2), msg1[:mw], curses.color_pair(3) | curses.A_BOLD)
+            safe_addstr(self.app.stdscr, my + 2, mx + max(0, (mw - len(msg2)) // 2), msg2[:mw], curses.color_pair(3))
+            safe_addstr(self.app.stdscr, my + 3, mx + max(0, (mw - len(msg3)) // 2), msg3[:mw], curses.color_pair(3) | curses.A_BOLD)
 
         self.app.stdscr.refresh()
 
         # Subtitle Preview Overlay
         if self.previewing_subs and self.preview_lines:
-            mw = min(80, width - 4)
-            mh = min(30, height - 4)
-            my = (height - mh) // 2
-            mx = (width - mw) // 2
+            mw, mh, my, mx = clamp_modal(height, width, 80, 30)
 
-            # Draw box
             for r in range(mh):
-                self.app.stdscr.addstr(my + r, mx, " " * mw, curses.color_pair(3))
+                safe_addstr(self.app.stdscr, my + r, mx, " " * mw, curses.color_pair(3))
 
-            # Header
             title = " Subtitle Preview (First 2000 lines) "
-            self.app.stdscr.addstr(
-                my, mx + (mw - len(title)) // 2, title, curses.color_pair(3) | curses.A_BOLD
+            safe_addstr(
+                self.app.stdscr, my, mx + max(0, (mw - len(title)) // 2), title[:mw], curses.color_pair(3) | curses.A_BOLD
             )
 
-            # Content
-            content_h = mh - 2
+            content_h = max(1, mh - 2)
             for i in range(content_h):
                 line_idx = self.preview_scroll + i
                 if line_idx < len(self.preview_lines):
                     line = self.preview_lines[line_idx]
-                    # truncation
                     if len(line) > mw - 2:
-                        line = line[: mw - 5] + "..."
-                    self.app.stdscr.addstr(my + 1 + i, mx + 2, line, curses.color_pair(3))
+                        line = line[: max(1, mw - 5)] + "..."
+                    safe_addstr(self.app.stdscr, my + 1 + i, mx + 2, line[: max(1, mw - 2)], curses.color_pair(3))
 
-            # Footer
             footer = " [UP/DOWN] Scroll | [ESC/ENTER] Close "
-            self.app.stdscr.addstr(
-                my + mh - 1, mx + (mw - len(footer)) // 2, footer, curses.color_pair(3)
+            safe_addstr(
+                self.app.stdscr, my + mh - 1, mx + max(0, (mw - len(footer)) // 2), footer[:mw], curses.color_pair(3)
             )
+
+    def _build_footer(self, width):
+        """Single source of truth for TrackEditor footer text and mouse hitboxes."""
+        mouse_status = "APP" if self.app.mouse_enabled else "TERM"
+        audio_tag = "DTS>AC3:On" if self.app.settings.convert_audio else "DTS>AC3:Off"
+        quit_label = "Back" if self.back_view else "Quit"
+
+        if width < 110:
+            return (
+                f" [SPC] Tgl | [ENT] Play | [L] Lang | [S+↑/↓] Move"
+                f" | [C] {audio_tag} | [D] Donor | [S] Save | [P] Prof | [M] {mouse_status} | [Q] {quit_label} "
+            )
+        return (
+            f" [SPACE] Toggle | [ENTER] Play | [L] Lang | [Shift+↑/↓] Reorder"
+            f" | [C] {audio_tag} | [D] Donor | [?] Help | [S] Save | [P] Profile | [M] Mouse:{mouse_status} | [Q/ESC] {quit_label} "
+        )
 
     def handle_input(self, key):
         height, width = self.app.stdscr.getmaxyx()
@@ -902,33 +901,16 @@ class TrackEditor:
 
                 # Footer buttons (row is height - 1)
                 if my == height - 1:
-                    # Build footer to find click zones
-                    mouse_status = "APP" if self.app.mouse_enabled else "TERM"
-                    audio_tag = "AC3:On" if self.app.settings.convert_audio else "AC3:Off"
-
-                    if width < 110:
-                        footer = (
-                            f" [SPC] Tgl | [ENT] Play | [L] Lang | [S+↑/↓] Move"
-                            f" | [C] {audio_tag} | [S] Start | [E] Enqueue | [P] Prof | [M] {mouse_status} | [Q] Back "
-                        )
-                    else:
-                        footer = (
-                            f" [SPACE] Toggle | [ENTER] Play | [L] Lang | [Shift+↑/↓] Reorder"
-                            f" | [C] Audio:{audio_tag} | [S] Start | [E] Enqueue | [P] Profile | [M] Mouse:{mouse_status} | [Q/ESC] Back "
-                        )
-
-                    # Center the footer
+                    footer = self._build_footer(width)
                     footer_start = (width - len(footer)) // 2
                     rel_x = mx - footer_start
 
-                    # Use dynamic position detection for all buttons
                     def find_button(text):
                         idx = footer.find(text)
                         if idx != -1:
                             return idx, idx + len(text)
                         return None, None
 
-                    # Check for Shift+↑/↓ or S+↑/↓ reorder buttons
                     shift_arrows = footer.find("[Shift+↑/↓]")
                     arrow_up, arrow_down = 7, 9
                     if shift_arrows == -1:
@@ -937,13 +919,12 @@ class TrackEditor:
 
                     if shift_arrows != -1:
                         if shift_arrows + arrow_up <= rel_x <= shift_arrows + arrow_up + 1:
-                            self.handle_input(curses.KEY_SR)  # Shift+Up
+                            self.handle_input(curses.KEY_SR)
                             return
                         elif shift_arrows + arrow_down <= rel_x <= shift_arrows + arrow_down + 1:
-                            self.handle_input(curses.KEY_SF)  # Shift+Down
+                            self.handle_input(curses.KEY_SF)
                             return
 
-                    # Check other buttons
                     buttons = [
                         ("[SPACE]", KEY_SPACE),
                         ("[SPC]", KEY_SPACE),
@@ -951,6 +932,7 @@ class TrackEditor:
                         ("[ENT]", KEY_ENTER),
                         ("[L]", KEY_L_LOWER),
                         ("[C]", KEY_C_LOWER),
+                        ("[D]", ord("d")),
                         ("[S]", KEY_S_LOWER),
                         ("[P]", KEY_P_LOWER),
                         ("[?]", KEY_HELP),
@@ -1028,7 +1010,12 @@ class TrackEditor:
             self._profile_keep = ", ".join(self.app.config.keep_langs)
             self._profile_discard = ", ".join(self.app.config.discard_langs)
             self._profile_prefer_ac3 = self.app.config.prefer_ac3_over_hd
+            self._profile_discard_commentaries = self.app.config.discard_commentaries
+            self._profile_discard_descriptions = self.app.config.discard_descriptions
+            self._profile_discard_sdh = self.app.config.discard_sdh
             self._profile_field = 0
+            self._profile_editing = False
+            self._profile_save_msg = ""
             self.showing_profile_overlay = True
         elif key in (KEY_O_LOWER, KEY_O_UPPER):
             MediaPreview.stop()
@@ -1112,44 +1099,7 @@ class TrackEditor:
                 if qm.has_pending_task(f.path):
                     continue
                 f_clone = copy.deepcopy(f)
-                
-                template_by_type = {
-                    "video": [t for t in template_media.tracks if t.codec_type == "video"],
-                    "audio": [t for t in template_media.tracks if t.codec_type == "audio"],
-                    "subtitle": [t for t in template_media.tracks if t.codec_type == "subtitle"],
-                }
-                target_by_type = {
-                    "video": [t for t in f_clone.tracks if t.codec_type == "video"],
-                    "audio": [t for t in f_clone.tracks if t.codec_type == "audio"],
-                    "subtitle": [t for t in f_clone.tracks if t.codec_type == "subtitle"],
-                }
-
-                tmpl_logical_pos = {}
-                for ctype, tracks in template_by_type.items():
-                    for i, t in enumerate(tracks):
-                        tmpl_logical_pos[id(t)] = (ctype, i)
-
-                new_tracks = []
-                for tmpl in template_media.tracks:
-                    ctype, pos = tmpl_logical_pos[id(tmpl)]
-                    target_typed_list = target_by_type.get(ctype, [])
-                    if pos < len(target_typed_list):
-                        t_track = target_typed_list[pos]
-                        t_track.enabled = tmpl.enabled
-                        t_track.language = tmpl.language
-                        t_track.tags = dict(tmpl.tags)
-                        new_tracks.append(t_track)
-
-                if len(new_tracks) == len(f_clone.tracks):
-                    f_clone.tracks = new_tracks
-                else:
-                    for i, t_track in enumerate(f_clone.tracks):
-                        if i < len(template_media.tracks):
-                            tmpl = template_media.tracks[i]
-                            t_track.enabled = tmpl.enabled
-                            t_track.language = tmpl.language
-                            t_track.tags = dict(tmpl.tags)
-
+                BatchDetector.apply_template(template_media, f_clone)
                 qm.add_task(f_clone, self.app.settings.output_mode, self.app.settings.convert_audio)
                 added_count += 1
             
@@ -1221,25 +1171,24 @@ class TrackEditor:
             "  [ESC] Cancel",
         ]
 
-        mw = max(56, max(len(ln) + 4 for ln in lines))
-        mw = min(mw, width - 4)  # Don't exceed terminal width
-        mh = len(lines) + 3
-        my = (height - mh) // 2
-        mx = (width - mw) // 2
+        desired_w = max(56, max(len(ln) + 4 for ln in lines))
+        mw, mh, my, mx = clamp_modal(height, width, desired_w, len(lines) + 3)
         for r in range(mh):
-            self.app.stdscr.addstr(my + r, mx, " " * mw, curses.color_pair(3))
-        title = "─" * (mw - 2)
+            safe_addstr(self.app.stdscr, my + r, mx, " " * mw, curses.color_pair(3))
+        title = "─" * max(2, mw - 2)
         title_text = " Save As "
-        tp = (len(title) - len(title_text)) // 2
+        tp = max(0, (len(title) - len(title_text)) // 2)
         title = title[:tp] + title_text + title[tp + len(title_text) :]
-        self.app.stdscr.addstr(my, mx + 1, title[: mw - 2], curses.color_pair(3) | curses.A_BOLD)
+        safe_addstr(self.app.stdscr, my, mx + 1, title[: max(1, mw - 2)], curses.color_pair(3) | curses.A_BOLD)
         for i, ln in enumerate(lines):
+            if i + 2 >= mh:
+                break
             attr = curses.color_pair(3)
             if "⚠" in ln:
                 attr = curses.color_pair(4)
             elif ln.strip().startswith("→"):
                 attr = curses.A_DIM
-            self.app.stdscr.addstr(my + 2 + i, mx, ln[:mw], attr)
+            safe_addstr(self.app.stdscr, my + 2 + i, mx, ln[:mw], attr)
 
     def _handle_output_dialog(self, key):
         """Handle keypresses inside the output mode dialog."""
@@ -1306,20 +1255,16 @@ class TrackEditor:
 
     def _draw_overwrite_warning_dialog(self, height, width):
         """Draw the warning dialog when choosing OVERWRITE while residual files exist."""
-        mw = 74
-        mh = 8
-        my = (height - mh) // 2
-        mx = (width - mw) // 2
+        mw, mh, my, mx = clamp_modal(height, width, 74, 8)
         for r in range(mh):
-            self.app.stdscr.addstr(my + r, mx, " " * mw, curses.color_pair(4))  # Red Background
+            safe_addstr(self.app.stdscr, my + r, mx, " " * mw, curses.color_pair(4))
 
-        title = "─── Residual Output Found ───────────────────────────────────"
-        self.app.stdscr.addstr(my, mx + 1, title, curses.color_pair(4) | curses.A_BOLD)
+        title = "─── Residual Output Found " + "─" * max(0, mw - 28)
+        safe_addstr(self.app.stdscr, my, mx + 1, title[: max(1, mw - 2)], curses.color_pair(4) | curses.A_BOLD)
 
         filename = os.path.basename(self.residual_file_to_delete)
-        # Using [O]rphan format to clarify it's an orphaned file
         lines = [
-            f"  A residual output file exists from a previous save:",
+            "  A residual output file exists from a previous save:",
             f"  > {filename}",
             "  Delete this residual file to prevent workspace confusion?",
             "",
@@ -1327,7 +1272,9 @@ class TrackEditor:
         ]
 
         for i, ln in enumerate(lines):
-            self.app.stdscr.addstr(my + 2 + i, mx, ln[:mw], curses.color_pair(4) | curses.A_BOLD)
+            if i + 2 >= mh:
+                break
+            safe_addstr(self.app.stdscr, my + 2 + i, mx, ln[:mw], curses.color_pair(4) | curses.A_BOLD)
 
     def _handle_overwrite_warning_dialog(self, key):
         """Handle keypresses inside the overwrite residual warning dialog."""
@@ -1356,23 +1303,19 @@ class TrackEditor:
 
     def _draw_profile_overlay(self, height, width):
         """Draw the profile save overlay."""
-        mw = 58
-        mh = 16
-        my = (height - mh) // 2
-        mx = (width - mw) // 2
+        mw, mh, my, mx = clamp_modal(height, width, 58, 16)
         for r in range(mh):
-            self.app.stdscr.addstr(my + r, mx, " " * mw, curses.color_pair(3))
-        title = "─── Save Default Profile ──────────────────────────"
-        self.app.stdscr.addstr(my, mx + 1, title[: mw - 2], curses.color_pair(3) | curses.A_BOLD)
+            safe_addstr(self.app.stdscr, my + r, mx, " " * mw, curses.color_pair(3))
+        title = "─── Save Default Profile " + "─" * max(0, mw - 27)
+        safe_addstr(self.app.stdscr, my, mx + 1, title[: max(1, mw - 2)], curses.color_pair(3) | curses.A_BOLD)
 
-        # Save confirmation message (right under title)
         if self._profile_save_msg:
-            self.app.stdscr.addstr(
-                my + 1, mx + 2, self._profile_save_msg[: mw - 4], curses.color_pair(5)
+            safe_addstr(
+                self.app.stdscr, my + 1, mx + 2, self._profile_save_msg[: max(1, mw - 4)], curses.color_pair(5)
             )
 
-        label_w = 24
-        val_w = mw - label_w - 4
+        label_w = min(24, max(12, mw - 12))
+        val_w = max(4, mw - label_w - 4)
 
         ac3_val = "[yes]" if self._profile_prefer_ac3 else "[no] "
         comm_val = "[yes]" if self._profile_discard_commentaries else "[no] "
@@ -1387,45 +1330,47 @@ class TrackEditor:
             ("Discard SDH Subs:", sdh_val),
         ]
         for i, (label, val) in enumerate(fields):
+            row_y = my + 3 + i
+            if row_y >= my + mh - 2:
+                break
             is_active = self._profile_field == i
             attr = curses.color_pair(5) if is_active else curses.color_pair(3)
-            row_y = my + 3 + i
-            self.app.stdscr.addstr(row_y, mx, f"  {label:<{label_w}}"[:mw], attr)
+            safe_addstr(self.app.stdscr, row_y, mx, f"  {label:<{label_w}}"[:mw], attr)
 
             if is_active and i < 2 and self._profile_editing:
-                # Editing mode: draw text field with cursor
                 text = val
                 cursor_pos = min(self._profile_cursor, len(text))
                 before = text[:cursor_pos]
                 after = text[cursor_pos:]
                 val_x = mx + 2 + label_w
-                self.app.stdscr.addstr(row_y, val_x, before[:val_w], attr)
+                safe_addstr(self.app.stdscr, row_y, val_x, before[:val_w], attr)
                 if cursor_pos < val_w:
                     cursor_ch = after[0] if after else " "
-                    self.app.stdscr.addstr(
-                        row_y, val_x + len(before), cursor_ch, attr | curses.A_REVERSE
+                    safe_addstr(
+                        self.app.stdscr, row_y, val_x + len(before), cursor_ch, attr | curses.A_REVERSE
                     )
                     if after[1:]:
-                        self.app.stdscr.addstr(
+                        safe_addstr(
+                            self.app.stdscr,
                             row_y,
                             val_x + len(before) + 1,
-                            after[1:][: val_w - cursor_pos - 1],
+                            after[1:][: max(0, val_w - cursor_pos - 1)],
                             attr,
                         )
             else:
-                self.app.stdscr.addstr(row_y, mx + 2 + label_w, val[:val_w], attr)
+                safe_addstr(self.app.stdscr, row_y, mx + 2 + label_w, val[:val_w], attr)
 
-        # Contextual hint
         if self._profile_editing:
             ctx = "  [ENTER] Confirm | [ESC] Discard changes"
         elif self._profile_field in (0, 1):
             ctx = "  [ENTER] Edit (comma-separated, e.g. eng, fra)"
         else:
             ctx = "  [ENTER/SPACE] Toggle"
-        self.app.stdscr.addstr(my + mh - 4, mx, ctx[:mw], curses.A_DIM)
+        if mh > 5:
+            safe_addstr(self.app.stdscr, my + mh - 4, mx, ctx[:mw], curses.A_DIM)
 
         hint = "  [TAB/↑↓] Navigate | [ESC] Close"
-        self.app.stdscr.addstr(my + mh - 2, mx, hint[:mw], curses.color_pair(3))
+        safe_addstr(self.app.stdscr, my + mh - 2, mx, hint[:mw], curses.color_pair(3))
 
     def _profile_get_text(self):
         """Return the current text field value for the active profile field."""
@@ -1609,6 +1554,35 @@ class TrackEditor:
         except Exception as e:
             self.status_message = f" Error reading file: {e} "
 
+    def _start_async_preview(self, file_path: str, type_idx: int, start_time: float, label: str):
+        """Extract audio snippet in a background thread so the TUI never freezes."""
+        self._preview_gen += 1
+        gen = self._preview_gen
+        MediaPreview.stop()
+        self.status_message = f" ⏳ Extracting {label}... "
+
+        def _worker():
+            wav_path = MediaPreview.extract_snippet(
+                file_path,
+                "audio",
+                type_idx,
+                start_time=start_time,
+            )
+            if gen != self._preview_gen:
+                if wav_path and os.path.exists(wav_path):
+                    try:
+                        os.remove(wav_path)
+                    except OSError:
+                        pass
+                return
+            if wav_path:
+                MediaPreview.play_snippet(wav_path)
+                self.status_message = f" Playing {label} ({PREVIEW_DURATION_SECONDS}s snippet) "
+            else:
+                self.status_message = " Preview extraction failed! "
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     def _play_current_track(self):
         with self._tracks_lock:
             if not self.media_file.tracks or self.selected_idx >= len(self.media_file.tracks):
@@ -1626,31 +1600,24 @@ class TrackEditor:
         if track.codec_type != "audio":
             return
 
-        # Visual feedback
         time_str = (
             f"{int(self.current_preview_time // 60):02d}:{int(self.current_preview_time % 60):02d}"
         )
-        self.status_message = f" Extracting snippet for track #{track.index} at {time_str}... "
-        self.draw()  # Force redraw to show status
 
         type_idx = 0
-        for t in self.media_file.tracks:
-            if t == track:
-                break
-            if t.source_path == track.source_path and t.codec_type == track.codec_type:
-                type_idx += 1
+        with self._tracks_lock:
+            for t in self.media_file.tracks:
+                if t == track:
+                    break
+                if t.source_path == track.source_path and t.codec_type == track.codec_type:
+                    type_idx += 1
 
-        wav_path = MediaPreview.extract_snippet(
+        self._start_async_preview(
             track.source_path or self.file_path,
-            "audio",
             type_idx,
-            start_time=self.current_preview_time,
+            self.current_preview_time,
+            f"Track #{track.index} at {time_str}",
         )
-        if wav_path:
-            MediaPreview.play_snippet(wav_path)
-            self.status_message = f" Playing Track #{track.index} at {time_str} ({PREVIEW_DURATION_SECONDS}s snippet) "
-        else:
-            self.status_message = " Extraction failed! "
 
     # ------------------------------------------------------------------
     # Donor overlay
@@ -1682,38 +1649,36 @@ class TrackEditor:
 
     def _draw_donor_overlay(self, height, width):
         """Donor File Picker overlay."""
-        mw = min(width - 4, 80)
-        list_visible = min(len(self._donor_list), height // 2)
-        mh = list_visible + 6
-        my = (height - mh) // 2
-        mx = (width - mw) // 2
+        list_visible = max(1, min(len(self._donor_list), max(1, height // 2)))
+        mw, mh, my, mx = clamp_modal(height, width, 80, list_visible + 6)
+        list_visible = max(1, mh - 6)
 
         for r in range(mh):
-            self.app.stdscr.addstr(my + r, mx, " " * mw, curses.color_pair(3))
+            safe_addstr(self.app.stdscr, my + r, mx, " " * mw, curses.color_pair(3))
 
         title = "─── Donor File Picker (alternative release) "
         title += "─" * max(0, mw - len(title) - 2)
-        self.app.stdscr.addstr(my, mx + 1, title[: mw - 2], curses.color_pair(3) | curses.A_BOLD)
+        safe_addstr(self.app.stdscr, my, mx + 1, title[: max(1, mw - 2)], curses.color_pair(3) | curses.A_BOLD)
 
         hint = "  [↑↓] Nav  [P] Prev  [A] Deep Analysis  [ENTER] Select  [ESC] Cancel"
-        self.app.stdscr.addstr(my + 1, mx, hint[: mw], curses.A_DIM)
+        safe_addstr(self.app.stdscr, my + 1, mx, hint[:mw], curses.A_DIM)
 
         if getattr(self, "_donor_bulk_computing", False):
-            spin = ["|" , "/", "-", "\\"][int(__import__("time").time() * 4) % 4]
+            spin = ["|", "/", "-", "\\"][int(__import__("time").time() * 4) % 4]
             done, total = self._donor_bulk_progress
             computing = f"  {spin} Analyzing donors {done}/{total}… (this may take a while)"
-            self.app.stdscr.addstr(my + 2, mx, computing[: mw], curses.color_pair(5))
+            safe_addstr(self.app.stdscr, my + 2, mx, computing[:mw], curses.color_pair(5))
         elif self._donor_computing:
-            spin = ["|" , "/", "-", "\\"][int(__import__("time").time() * 4) % 4]
+            spin = ["|", "/", "-", "\\"][int(__import__("time").time() * 4) % 4]
             computing = f"  {spin} Computing sync offset… (this takes ~5s)"
-            self.app.stdscr.addstr(my + 2, mx, computing[: mw], curses.color_pair(5))
+            safe_addstr(self.app.stdscr, my + 2, mx, computing[:mw], curses.color_pair(5))
         elif self._donor_confidence > 0:
             sign = "+" if self._donor_offset >= 0 else ""
             conf_pct = int(self._donor_confidence * 100)
             result = f"  ✓ Offset: {sign}{self._donor_offset:.2f}s  Confidence: {conf_pct}%"
-            self.app.stdscr.addstr(my + 2, mx, result[: mw], curses.color_pair(5))
+            safe_addstr(self.app.stdscr, my + 2, mx, result[:mw], curses.color_pair(5))
         else:
-            self.app.stdscr.addstr(my + 2, mx, " " * mw, curses.color_pair(3))
+            safe_addstr(self.app.stdscr, my + 2, mx, " " * mw, curses.color_pair(3))
 
         # Ensure scroll window
         if self._donor_sel < self._donor_scroll:
@@ -1723,29 +1688,29 @@ class TrackEditor:
 
         for i in range(list_visible):
             idx = i + self._donor_scroll
-            if idx >= len(self._donor_list):
+            if idx >= len(self._donor_list) or 3 + i >= mh - 1:
                 break
-            
+
             item = self._donor_list[idx]
             dpath, dpct = item[0], item[1]
             conf = item[2] if len(item) > 2 else None
-            
+
             fname = os.path.basename(dpath)
             is_sel = idx == self._donor_sel
             attr = curses.color_pair(5) if is_sel else curses.color_pair(3)
             prefix = "> " if is_sel else "  "
-            
+
             length_tag = f"[Len: {dpct:.1f}%]"
             if conf is None:
                 sync_tag = "[Sync:   ? ]"
             else:
                 sync_tag = f"[Sync: {int(conf*100):>3}%]"
-                
+
             line = f"{prefix}{length_tag} {sync_tag}  {fname}"
-            self.app.stdscr.addstr(my + 3 + i, mx, line[: mw], attr)
+            safe_addstr(self.app.stdscr, my + 3 + i, mx, line[:mw], attr)
 
         footer = "  [ENTER] Confirm donor  [P] Preview  [Q/ESC] Cancel"
-        self.app.stdscr.addstr(my + mh - 1, mx, footer[: mw], curses.A_DIM)
+        safe_addstr(self.app.stdscr, my + mh - 1, mx, footer[:mw], curses.A_DIM)
 
     def _handle_donor_overlay(self, key):
         """Key handler for Donor File Picker."""
@@ -1757,18 +1722,11 @@ class TrackEditor:
         elif key == curses.KEY_DOWN and self._donor_sel < len(self._donor_list) - 1:
             self._donor_sel += 1
         elif key in (KEY_P_LOWER, KEY_P_UPPER):
-            # Preview the first audio track of the donor file using existing infra
+            # Preview the first audio track of the donor file asynchronously
             if not self._donor_list:
                 return
             donor_path = self._donor_list[self._donor_sel][0]
-            self.status_message = f" Extracting donor preview… "
-            self.draw()
-            wav = MediaPreview.extract_snippet(donor_path, "audio", 0, start_time=0.0)
-            if wav:
-                MediaPreview.play_snippet(wav)
-                self.status_message = f" Previewing: {os.path.basename(donor_path)} "
-            else:
-                self.status_message = " Preview extraction failed. "
+            self._start_async_preview(donor_path, 0, 0.0, os.path.basename(donor_path))
                 
         elif key in (KEY_A_LOWER, KEY_A_UPPER):
             if not self._donor_list or getattr(self, "_donor_bulk_computing", False) or self._donor_computing:
@@ -1867,23 +1825,20 @@ class TrackEditor:
 
     def _draw_donor_track_picker(self, height, width):
         """Second overlay: pick which tracks to import from the donor."""
-        mw = min(width - 4, 82)
-        list_visible = min(max(len(self._donor_track_list), 1), height // 2)
-        mh = list_visible + 7
-        my = (height - mh) // 2
-        mx = (width - mw) // 2
+        list_visible = max(1, min(max(len(self._donor_track_list), 1), max(1, height // 2)))
+        mw, mh, my, mx = clamp_modal(height, width, 82, list_visible + 7)
 
         for r in range(mh):
-            self.app.stdscr.addstr(my + r, mx, " " * mw, curses.color_pair(3))
+            safe_addstr(self.app.stdscr, my + r, mx, " " * mw, curses.color_pair(3))
 
         title = "─── Import Tracks from Donor "
         title += "─" * max(0, mw - len(title) - 2)
-        self.app.stdscr.addstr(my, mx + 1, title[: mw - 2], curses.color_pair(3) | curses.A_BOLD)
+        safe_addstr(self.app.stdscr, my, mx + 1, title[: max(1, mw - 2)], curses.color_pair(3) | curses.A_BOLD)
 
         if self._donor_computing:
             spin = ["|", "/", "-", "\\"][int(__import__("time").time() * 4) % 4]
-            self.app.stdscr.addstr(
-                my + 1, mx, f"  {spin} Computing sync offset…"[:mw], curses.color_pair(5)
+            safe_addstr(
+                self.app.stdscr, my + 1, mx, f"  {spin} Computing sync offset…"[:mw], curses.color_pair(5)
             )
         else:
             sign = "+" if self._donor_offset >= 0 else ""
@@ -1891,20 +1846,22 @@ class TrackEditor:
             warn = " ⚠ Low confidence" if self._donor_confidence < 0.6 else ""
             sync_str = f"  Sync offset: {sign}{self._donor_offset:.2f}s  Confidence: {conf_pct}%{warn}"
             attr = curses.color_pair(4) if self._donor_confidence < 0.6 else curses.color_pair(5)
-            self.app.stdscr.addstr(my + 1, mx, sync_str[:mw], attr)
+            safe_addstr(self.app.stdscr, my + 1, mx, sync_str[:mw], attr)
 
         donor_name = os.path.basename(self._donor_chosen_path)
-        self.app.stdscr.addstr(
-            my + 2, mx, f"  Donor: {donor_name}"[:mw], curses.A_DIM
+        safe_addstr(
+            self.app.stdscr, my + 2, mx, f"  Donor: {donor_name}"[:mw], curses.A_DIM
         )
 
         hint = "  [↑↓] Navigate  [SPACE] Toggle  [ENTER] Import selected  [Q/ESC] Cancel"
-        self.app.stdscr.addstr(my + 3, mx, hint[:mw], curses.A_DIM)
+        safe_addstr(self.app.stdscr, my + 3, mx, hint[:mw], curses.A_DIM)
 
         if not self._donor_track_list:
-            self.app.stdscr.addstr(my + 4, mx, "  (No audio tracks in donor file)", curses.color_pair(3))
+            safe_addstr(self.app.stdscr, my + 4, mx, "  (No audio tracks in donor file)"[:mw], curses.color_pair(3))
         else:
             for i, track in enumerate(self._donor_track_list):
+                if 4 + i >= mh - 1:
+                    break
                 is_cursor = i == self._donor_track_cursor
                 is_checked = i in self._donor_track_sel
                 check = "[X]" if is_checked else "[ ]"
@@ -1912,10 +1869,10 @@ class TrackEditor:
                 attr = curses.color_pair(5) if is_cursor else curses.color_pair(3)
                 info = track.display_info
                 line = f"{prefix}{check} Stream #{track.index}: {info}"
-                self.app.stdscr.addstr(my + 4 + i, mx, line[:mw], attr)
+                safe_addstr(self.app.stdscr, my + 4 + i, mx, line[:mw], attr)
 
         footer = "  [ENTER] Import selected  [Q/ESC] Cancel"
-        self.app.stdscr.addstr(my + mh - 1, mx, footer[:mw], curses.A_DIM)
+        safe_addstr(self.app.stdscr, my + mh - 1, mx, footer[:mw], curses.A_DIM)
 
     def _handle_donor_track_picker(self, key):
         """Key handler for Donor Track Picker."""

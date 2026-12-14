@@ -85,7 +85,7 @@ class DonorAligner:
             "-hide_banner", "-nostats", "-v", "info",
             "-ss", "0",
             "-t", str(DonorAligner.PROBE_SECS),
-            "-i", file_path,
+            "-i", os.path.abspath(file_path),
             "-map", f"0:{stream_index}",
             "-af", "ebur128",
             "-f", "null",

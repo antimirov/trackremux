@@ -81,6 +81,8 @@ class QueueManager:
                 self.queue_file_path = queue_file_path
 
             self._lock_file_path = self.queue_file_path + ".lock"
+            self._last_mtime_ns: Optional[int] = None
+            self._last_size: Optional[int] = None
             self._tasks: List[QueuedTask] = []
             self.load()
             self.clean_stale_tasks()
@@ -104,11 +106,16 @@ class QueueManager:
     def _load_unlocked(self):
         if not os.path.exists(self.queue_file_path):
             self._tasks = []
+            self._last_mtime_ns = None
+            self._last_size = None
             return
         try:
+            st = os.stat(self.queue_file_path)
             with open(self.queue_file_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
                 self._tasks = [QueuedTask.from_dict(t) for t in data]
+            self._last_mtime_ns = st.st_mtime_ns
+            self._last_size = st.st_size
         except Exception as e:
             logger.error(f"Failed to load queue file: {e}")
             self._tasks = []
@@ -132,6 +139,12 @@ class QueueManager:
                 os.fsync(tmp.fileno())
             os.replace(temp_path, self.queue_file_path)
             temp_path = None
+            try:
+                st = os.stat(self.queue_file_path)
+                self._last_mtime_ns = st.st_mtime_ns
+                self._last_size = st.st_size
+            except OSError:
+                pass
         except Exception as e:
             logger.error(f"Failed to save queue file: {e}")
         finally:
@@ -145,6 +158,18 @@ class QueueManager:
         """Load the queue from disk."""
         with self.lock, self._interprocess_lock():
             self._load_unlocked()
+
+    def reload_if_changed(self) -> bool:
+        """Reload queue.json only when its size or mtime_ns changed on disk."""
+        try:
+            st = os.stat(self.queue_file_path)
+            if st.st_mtime_ns == self._last_mtime_ns and st.st_size == self._last_size:
+                return False
+        except OSError:
+            if not self._tasks and self._last_mtime_ns is None:
+                return False
+        self.load()
+        return True
 
     def save(self):
         """Save the current queue to disk atomically."""

@@ -45,6 +45,7 @@ from .constants import (
 )
 from .editor import TrackEditor
 from .formatters import format_size
+from .ui_helpers import clamp_modal, safe_addstr
 
 
 def get_display_name(name, width):
@@ -496,7 +497,7 @@ class FileExplorer:
 
         # Header
         self.app.stdscr.attron(curses.color_pair(1) | curses.A_BOLD)
-        self.app.stdscr.addstr(0, 0, " " * width)  # Clear the line
+        safe_addstr(self.app.stdscr, 0, 0, " " * width)  # Clear the line
 
         label = "Media Browser: "
 
@@ -536,8 +537,8 @@ class FileExplorer:
         path_str = self._shorten_path(self.path, max_path_width) + " "
 
         start_x = 0
-        self.app.stdscr.addstr(0, start_x, label, curses.color_pair(1) | curses.A_BOLD)
-        self.app.stdscr.addstr(0, start_x + len(label), path_str, curses.A_DIM)
+        safe_addstr(self.app.stdscr, 0, start_x, label, curses.color_pair(1) | curses.A_BOLD)
+        safe_addstr(self.app.stdscr, 0, start_x + len(label), path_str, curses.A_DIM)
         header_end = start_x + len(label) + len(path_str)
 
         self.app.stdscr.attroff(curses.color_pair(1) | curses.A_BOLD)
@@ -559,14 +560,14 @@ class FileExplorer:
                 # Position after the Media Browser info
                 start_col = header_end + 2
                 if width > start_col + len(progress_text):
-                    self.app.stdscr.addstr(0, start_col, progress_text, curses.color_pair(2))
+                    safe_addstr(self.app.stdscr, 0, start_col, progress_text, curses.color_pair(2))
             else:
                 # Brief completion message
                 complete_text = " Scan Complete "
                 start_col = header_end + 2
                 if width > start_col + len(complete_text):
-                    self.app.stdscr.addstr(
-                        0, start_col, complete_text, curses.color_pair(2) | curses.A_BOLD
+                    safe_addstr(
+                        self.app.stdscr, 0, start_col, complete_text, curses.color_pair(2) | curses.A_BOLD
                     )
 
         # Sorted By Label (right-aligned)
@@ -575,34 +576,27 @@ class FileExplorer:
         sort_text = f" [ Sorted by: {sort_label} {dir_arrow} ] "
         sort_x = width - len(sort_text)
         if width > len(sort_text):  # Ensure it fits
-            self.app.stdscr.addstr(0, sort_x, sort_text, curses.color_pair(3) | curses.A_BOLD)
+            safe_addstr(self.app.stdscr, 0, sort_x, sort_text, curses.color_pair(3) | curses.A_BOLD)
 
         # Batch Indicator in Header (Positioned left of Sort)
         if self.batches:
             batch_text = f" [B]ATCH: {len(self.batches)} groups "
             batch_len = len(batch_text)
-            # Position it left of sort_text with some padding
             batch_x = sort_x - batch_len - 2
-
-            # Ensure it doesn't overlap with left-side content (approx 40-50 chars usually)
-            # But header_end tracks title + scan progress
-            # scanning progress ends around header_end + 30?
-            # Safe check: width > 80?
             if batch_x > 20:
-                self.app.stdscr.addstr(0, batch_x, batch_text, curses.color_pair(5) | curses.A_BOLD)
+                safe_addstr(self.app.stdscr, 0, batch_x, batch_text, curses.color_pair(5) | curses.A_BOLD)
 
         # Column Headers
-        # track_info (26) + space (1) + name + space (1) + lang (15) + space (2) + size (10)
-        fixed_width = 55 + MARGIN  # 26 + 1 + 15 + 2 + 10 + 1(margin/padding approx)
-        name_col_width = max(20, width - fixed_width)
+        fixed_width = 55 + MARGIN
+        name_col_width = max(10, width - fixed_width)
 
         headers = f" {'TRACKS / AUDIO SIZE':<26} {'FILENAME':<{name_col_width}} {'LANGUAGES':<15}  {'SIZE':>10}"
-        self.app.stdscr.addstr(
-            1, 0, headers[: width - 1].ljust(width - 1), curses.A_BOLD | curses.A_UNDERLINE
+        safe_addstr(
+            self.app.stdscr, 1, 0, headers[: max(1, width - 1)].ljust(max(1, width - 1)), curses.A_BOLD | curses.A_UNDERLINE
         )
 
         # File List
-        list_height = height - 5
+        list_height = max(1, height - 5)
 
         if self.loading:
             # Debounce: Only show loading if it takes longer than 200ms
@@ -615,14 +609,12 @@ class FileExplorer:
             msg = " Loading directory contents... "
             y = height // 2
             x = max(0, (width - len(msg)) // 2)
-            self.app.stdscr.addstr(y, x, msg, curses.color_pair(5) | curses.A_BOLD)
+            safe_addstr(self.app.stdscr, y, x, msg, curses.color_pair(5) | curses.A_BOLD)
 
-            # Simple Spinner?
             spinner = "|/-\\"
             cycle = int(time.time() * 10) % 4
-            self.app.stdscr.addstr(y + 1, width // 2, spinner[cycle], curses.color_pair(3))
+            safe_addstr(self.app.stdscr, y + 1, width // 2, spinner[cycle], curses.color_pair(3))
 
-            # Draw footer and return
             self._draw_footer(height, width)
             self.app.stdscr.refresh()
             return
@@ -660,14 +652,13 @@ class FileExplorer:
                 # But safer to just check existence in self.dirs
                 if filename in self.dirs:
                     display_filename = get_display_name(filename + "/", name_col_width)
-                    # " [ DIR                 ] " is 24 chars to match new track info width
-                    # track info is 24: " [xx aud: DTS xxxxx.x ]"
                     dir_tag = " [ DIR                 ]"
                     line = f"{dir_tag} {display_filename}"
-                    self.app.stdscr.addstr(
+                    safe_addstr(
+                        self.app.stdscr,
                         i + FILE_LIST_Y_OFFSET,
                         0,
-                        line[: width - 1].ljust(width - 1),
+                        line[: max(1, width - 1)].ljust(max(1, width - 1)),
                         attr | curses.A_BOLD,
                     )
                     continue
@@ -815,33 +806,37 @@ class FileExplorer:
                 else:
                     draw_attr = attr_override if attr_override else attr
 
-                self.app.stdscr.addstr(
-                    i + FILE_LIST_Y_OFFSET, 0, line[: width - 1].ljust(width - 1), draw_attr
+                safe_addstr(
+                    self.app.stdscr,
+                    i + FILE_LIST_Y_OFFSET,
+                    0,
+                    line[: max(1, width - 1)].ljust(max(1, width - 1)),
+                    draw_attr,
                 )
 
                 # Overwrite size with color if interesting
                 if idx != self.selected_idx:
-                    # Size starts 10 chars from the end of the composed line (before trailing spaces if width > len(line))
-                    # But if the window is too small, we shouldn't draw out of bounds
                     size_x = max(0, len(line) - 10)
                     if size_x + 10 <= width - 1:
                         if is_converted:
-                            self.app.stdscr.addstr(
+                            safe_addstr(
+                                self.app.stdscr,
                                 i + FILE_LIST_Y_OFFSET,
                                 size_x,
                                 sz_str,
                                 curses.color_pair(2) | curses.A_BOLD,
                             )
                         elif is_temp:
-                            self.app.stdscr.addstr(
+                            safe_addstr(
+                                self.app.stdscr,
                                 i + FILE_LIST_Y_OFFSET,
                                 size_x,
                                 sz_str,
                                 curses.color_pair(3) | curses.A_DIM,
                             )
                         elif has_converted:
-                            self.app.stdscr.addstr(
-                                i + FILE_LIST_Y_OFFSET, size_x, sz_str, curses.color_pair(1)
+                            safe_addstr(
+                                self.app.stdscr, i + FILE_LIST_Y_OFFSET, size_x, sz_str, curses.color_pair(1)
                             )
                 continue  # Skip the default addstr below
             elif media:
@@ -856,8 +851,12 @@ class FileExplorer:
                 if not attr & curses.color_pair(5):
                     attr |= curses.A_DIM
 
-            self.app.stdscr.addstr(
-                i + FILE_LIST_Y_OFFSET, 0, line[: width - 1].ljust(width - 1), attr
+            safe_addstr(
+                self.app.stdscr,
+                i + FILE_LIST_Y_OFFSET,
+                0,
+                line[: max(1, width - 1)].ljust(max(1, width - 1)),
+                attr,
             )
 
         self._draw_footer(height, width)
@@ -866,30 +865,28 @@ class FileExplorer:
             my_pid = os.getpid()
             active_tasks = [t for t in self.app.queue_manager.get_tasks() if t.status in ("pending", "running") and t.owner_pid == my_pid]
             count = len(active_tasks)
-            
+
             msg1 = f" You have {count} active task(s) in the background queue. "
             msg2 = " Quitting will pause them. Resume next time? "
             msg3 = " [Y] Quit / [N] Cancel "
-            
-            w = max(len(msg1), len(msg2), len(msg3)) + 4
-            h = 5
-            sy = height // 2 - h // 2
-            sx = width // 2 - w // 2
-            
+
+            desired_w = max(len(msg1), len(msg2), len(msg3)) + 4
+            w, h, sy, sx = clamp_modal(height, width, desired_w, 5)
+
             for i in range(h):
-                self.app.stdscr.addstr(sy + i, sx, " " * w, curses.color_pair(3))
-                
-            self.app.stdscr.addstr(sy + 1, sx + (w - len(msg1)) // 2, msg1, curses.color_pair(3) | curses.A_BOLD)
-            self.app.stdscr.addstr(sy + 2, sx + (w - len(msg2)) // 2, msg2, curses.color_pair(3))
-            self.app.stdscr.addstr(sy + 3, sx + (w - len(msg3)) // 2, msg3, curses.color_pair(3) | curses.A_BOLD)
+                safe_addstr(self.app.stdscr, sy + i, sx, " " * w, curses.color_pair(3))
+
+            safe_addstr(self.app.stdscr, sy + 1, sx + max(0, (w - len(msg1)) // 2), msg1[:w], curses.color_pair(3) | curses.A_BOLD)
+            safe_addstr(self.app.stdscr, sy + 2, sx + max(0, (w - len(msg2)) // 2), msg2[:w], curses.color_pair(3))
+            safe_addstr(self.app.stdscr, sy + 3, sx + max(0, (w - len(msg3)) // 2), msg3[:w], curses.color_pair(3) | curses.A_BOLD)
 
         self.app.stdscr.refresh()
 
         # Trigger prioritization for current view
         self._prioritize_visible()
 
-    def _draw_footer(self, height, width):
-        # Footer - split into left and right sections
+    def _build_footer_parts(self, width):
+        """Return (left_text, right_text, x_pos) shared between rendering and mouse hitboxes."""
         mouse_status = "APP" if self.app.mouse_enabled else "TERM"
         filter_tag = " HD Aud" if self.dts_filter else " All"
         sort_footer = f" Sort: [N]ame, [S]ize, [T]racks, [A]ud Size | [D] Filter:{filter_tag} "
@@ -899,27 +896,29 @@ class FileExplorer:
         batch_opt = "[B]atch | " if self.batches else ""
         action_footer = f"[?] Help | [ENTER] Open | {batch_opt}[V] Queue | [R]escan | [Q/ESC] {quit_label} "
 
+        left_text = sort_footer[: max(1, width - 1)]
+        right_text = f" {mouse_footer} | {action_footer}"
+        x_pos = max(len(left_text) + 2, width - len(right_text) - 1)
+        return left_text, right_text, x_pos
+
+    def _draw_footer(self, height, width):
+        left_text, right_text, x_pos = self._build_footer_parts(width)
+
         # Draw left-aligned sort section
-        left_text = sort_footer[: width - 1]
-        self.app.stdscr.addstr(height - 1, 0, left_text, curses.color_pair(3))
+        safe_addstr(self.app.stdscr, height - 1, 0, left_text, curses.color_pair(3))
 
         # Draw right-aligned action section
-        right_text = f" {mouse_footer} | {action_footer}"
-        # Ensure we don't exceed screen width and leave room for last column
-        x_pos = max(len(left_text) + 2, width - len(right_text) - 1)
-        if x_pos > 0 and x_pos < width - 1:
-            # Truncate text to fit within bounds
+        if 0 < x_pos < width - 1:
             max_len = width - x_pos - 1
             if max_len > 0:
-                display_text = right_text[:max_len]
-                self.app.stdscr.addstr(height - 1, x_pos, display_text, curses.color_pair(3))
+                safe_addstr(self.app.stdscr, height - 1, x_pos, right_text[:max_len], curses.color_pair(3))
 
         self.app.stdscr.refresh()
 
     def handle_input(self, key):
         height, width = self.app.stdscr.getmaxyx()
         sorted_files = self._get_sorted_files()
-        list_height = height - 5
+        list_height = max(1, height - 5)
 
         if self.confirming_quit:
             if key in (ord('y'), ord('Y'), KEY_ENTER):
@@ -1039,7 +1038,11 @@ class FileExplorer:
                                 # Open file in editor
                                 media = self.metadata.get(filename)
                                 self.app.switch_view(
-                                    TrackEditor(self.app, media or file_path, back_view=self)
+                                    TrackEditor(
+                                        self.app,
+                                        media if media and getattr(media, "probed", False) else file_path,
+                                        back_view=self,
+                                    )
                                 )
                         else:
                             # Single click - just select
@@ -1047,43 +1050,28 @@ class FileExplorer:
 
                 # Footer buttons (row is height - 1)
                 if my == height - 1:
-                    # Build footer to find click zones (now split into left and right sections)
-                    mouse_status = "APP" if self.app.mouse_enabled else "TERM"
-                    sort_footer = " Sort: [N]ame, [S]ize, [T]racks, [A]ud Size "
-                    quit_label = "Back" if self.back_view else "Quit"
-                    mouse_footer = f"[M] Mouse: {mouse_status}"
-                    batch_opt = "[B]atch | " if self.batches else ""
-                    help_opt = "[?] Help | "
-                    action_footer = f"{help_opt}[ENTER] Open | {batch_opt}[V] Queue | [R]escan | [Q/ESC] {quit_label} "
-                    right_text = f" {mouse_footer} | {action_footer}"
+                    sort_footer, right_text, right_start = self._build_footer_parts(width)
 
-                    # Use dynamic position detection for all buttons
                     def find_button(text, search_string):
                         idx = search_string.find(text)
                         if idx != -1:
                             return idx, idx + len(text)
                         return None, None
 
-                    # Check left section (sort) buttons - starts at position 0
-                    left_start = 0
                     buttons_left = [
                         ("[N]ame", KEY_N_LOWER),
                         ("[S]ize", KEY_S_LOWER),
                         ("[T]racks", KEY_T_LOWER),
                         ("[A]ud Size", KEY_A_LOWER),
+                        ("[D]", KEY_D_LOWER),
                     ]
 
                     for button_text, key_code in buttons_left:
                         start, end = find_button(button_text, sort_footer)
-                        if start is not None:
-                            abs_start = left_start + start
-                            abs_end = left_start + end
-                            if abs_start <= mx <= abs_end:
-                                self.handle_input(key_code)
-                                return
+                        if start is not None and start <= mx <= end:
+                            self.handle_input(key_code)
+                            return
 
-                    # Check right section buttons
-                    right_start = max(len(sort_footer) + 2, width - len(right_text))
                     buttons_right = [
                         ("[?]", KEY_HELP),
                         ("[M]", KEY_M_LOWER),

@@ -10,6 +10,7 @@ from .models import MediaFile, Track
 class MediaProbe:
     @staticmethod
     def probe(file_path: str) -> MediaFile:
+        file_path = os.path.abspath(file_path)
         if not os.path.exists(file_path):
             raise FileNotFoundError(f"File not found: {file_path}")
 
@@ -141,6 +142,7 @@ class MediaProbe:
         Probe a media file with persistent SQLite caching.
         If force=True, bypasses the cache and updates it with fresh ffprobe data.
         """
+        file_path = os.path.abspath(file_path)
         if not os.path.exists(file_path):
             raise FileNotFoundError(f"File not found: {file_path}")
 

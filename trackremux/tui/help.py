@@ -5,7 +5,7 @@ from .constants import KEY_ESC, KEY_Q_LOWER, KEY_Q_UPPER, KEY_HELP, KEY_H_LOWER,
 try:
     VERSION = version("trackremux")
 except PackageNotFoundError:
-    VERSION = "0.12.3"
+    VERSION = "0.14.0"
 
 # Help content for various screens
 HELP_CONTENT = {
@@ -19,7 +19,8 @@ or incompatible audio formats.
 [ CONCEPTS ]
 - SCANNING: TrackRemux scans your files in the background. It prioritizes 
   whatever is currently visible on your screen.
-- GREEN SIZE: Means the file has been processed by TrackRemux.
+- GREEN SIZE: Means the file is a converted_* output file.
+- CYAN SIZE: Means a converted counterpart already exists for this source file.
 - BADGES (THD, DTS, PCM): High-quality audio formats that might not play 
   on all devices. Use the [D] filter to find them.
 - [B]ATCH: If similar files (like TV episodes) are found, group them to 
@@ -75,6 +76,8 @@ lossless (no quality loss), extremely fast, and saves space.
 - A:            Apply your Profile to the current file instantly.
 - D:            Open Donor File Picker to import external audio.
 - S:            Start remuxing (opens Output Mode dialog).
+- O:            Choose Output Mode ([O]verwrite / [L]ocal / [R]emote).
+- V:            Open Background Queue View.
 - ?:            Show this Help screen.
 - ESC / Q:      Back to Media Browser.
 """,
@@ -115,6 +118,19 @@ if you want to inspect what's happening under the hood.
 
 On completion, you'll see a summary of the operation and any 
 automatic fallbacks that occurred during audio conditioning.
+""",
+    "QueueView": """
+[ Task Queue ] -- Background remux manager.
+
+View pending, running, completed, and failed conversions across TrackRemux.
+
+[ KEYBOARD SHORTCUTS ]
+- UP / DOWN:    Navigate queued jobs.
+- PgUp / PgDn:  Scroll by page.
+- SPACE:        Pause or resume the background queue worker.
+- D:            Delete selected non-running task from queue.
+- C:            Clear completed and failed tasks.
+- Q / ESC:      Return to previous screen.
 """
 }
 

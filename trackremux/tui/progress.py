@@ -1,5 +1,6 @@
 import curses
 import os
+import shlex
 import shutil
 import threading
 import time
@@ -11,6 +12,7 @@ from ..core.models import OutputMode
 from .constants import KEY_ESC, KEY_Q_LOWER, KEY_Q_UPPER, KEY_HELP, KEY_H_LOWER, KEY_H_UPPER
 from .formatters import format_duration, format_size
 from .help import HelpView
+from .ui_helpers import safe_addstr
 
 
 # Hidden directory names used for staging and trash
@@ -415,17 +417,17 @@ class ProgressView:
 
         # Header bar
         self.app.stdscr.attron(curses.color_pair(1) | curses.A_BOLD)
-        self.app.stdscr.addstr(0, 0, " " * width)
-        self.app.stdscr.addstr(0, 1, "[Q/ESC] CANCEL", curses.color_pair(5))
+        safe_addstr(self.app.stdscr, 0, 0, " " * width)
+        safe_addstr(self.app.stdscr, 0, 1, "[Q/ESC] CANCEL", curses.color_pair(5))
         if width > 10:
-            self.app.stdscr.addstr(0, width - 4, "[X]", curses.color_pair(5))
+            safe_addstr(self.app.stdscr, 0, width - 4, "[X]", curses.color_pair(5))
         label = " Converting: "
         fname = f"{self.media_file.filename} "
         full_header_len = len(label) + len(fname)
         if full_header_len < width - 20:
             start_x = (width - full_header_len) // 2
-            self.app.stdscr.addstr(0, start_x, label, curses.color_pair(1) | curses.A_BOLD)
-            self.app.stdscr.addstr(0, start_x + len(label), fname, curses.A_DIM)
+            safe_addstr(self.app.stdscr, 0, start_x, label, curses.color_pair(1) | curses.A_BOLD)
+            safe_addstr(self.app.stdscr, 0, start_x + len(label), fname, curses.A_DIM)
         self.app.stdscr.attroff(curses.color_pair(1) | curses.A_BOLD)
 
         # Output target info row
@@ -444,13 +446,13 @@ class ProgressView:
         else:
             audio_label = ""
         target_info = f" [{mode_label}] → {self.output_name}{audio_label} "
-        self.app.stdscr.addstr(1, 0, target_info.center(width), curses.A_BOLD)
+        safe_addstr(self.app.stdscr, 1, 0, target_info.center(width), curses.A_BOLD)
 
         # Codec attempt history (only when there were multiple attempts / fallbacks)
         row = 2
         if self.codec_attempts:
             attempts_str = " | ".join(self.codec_attempts)
-            self.app.stdscr.addstr(row, 0, f" {attempts_str} ".center(width)[:width - 1], curses.A_DIM)
+            safe_addstr(self.app.stdscr, row, 0, f" {attempts_str} ".center(width), curses.A_DIM)
             row += 1
 
         # Spacer
@@ -458,7 +460,7 @@ class ProgressView:
 
         # Size info
         size_info = f" Est. {format_size(self.estimated_size_mb)}  →  Current: {format_size(self.actual_size_mb)} "
-        self.app.stdscr.addstr(row, 0, size_info.center(width), curses.color_pair(2))
+        safe_addstr(self.app.stdscr, row, 0, size_info.center(width), curses.color_pair(2))
         row += 1
 
         # ETA (only while running)
@@ -474,7 +476,7 @@ class ProgressView:
                 if media_speed > 0:
                     remaining_real = remaining_media / media_speed
                     eta_str = f" ETA: {format_duration(remaining_real)} | Speed: {media_speed:.2f}x "
-                    self.app.stdscr.addstr(row, 0, eta_str.center(width), curses.color_pair(3))
+                    safe_addstr(self.app.stdscr, row, 0, eta_str.center(width), curses.color_pair(3))
         row += 1
 
         # Status line
@@ -482,29 +484,29 @@ class ProgressView:
             curses.color_pair(2) if self.success
             else (curses.color_pair(4) if self.done and not self.success else curses.color_pair(3))
         )
-        self.app.stdscr.addstr(row, 0, self.status.center(width), status_color)
+        safe_addstr(self.app.stdscr, row, 0, self.status.center(width), status_color)
         row += 2
 
         # Progress bar
-        bar_width = min(70, width - 10)
+        bar_width = max(5, min(70, width - 10))
         filled = int(bar_width * self.percent / 100)
         bar = "[" + "█" * filled + " " * (bar_width - filled) + "]"
-        self.app.stdscr.addstr(row, 0, f" {bar} {self.percent:3d}% ".center(width), curses.color_pair(3))
+        safe_addstr(self.app.stdscr, row, 0, f" {bar} {self.percent:3d}% ".center(width), curses.color_pair(3))
         row += 2
 
         # Elapsed time
         time_status = f" Elapsed: {format_duration(elapsed)} "
         attr = curses.color_pair(2) | curses.A_BOLD if self.done else curses.A_DIM
-        self.app.stdscr.addstr(row, 0, time_status.center(width), attr)
+        safe_addstr(self.app.stdscr, row, 0, time_status.center(width), attr)
         row += 1
 
         # [C] hint (replaces full command dump)
-        self.app.stdscr.addstr(row, 0, " [C] Copy ffmpeg command to clipboard ".center(width), curses.A_DIM)
+        safe_addstr(self.app.stdscr, row, 0, " [C] Copy ffmpeg command to clipboard ".center(width), curses.A_DIM)
         row += 2
 
         # On failure: show last error lines from the ffmpeg log
         if self.done and not self.success:
-            self.app.stdscr.addstr(row, 1, " FFmpeg errors: ", curses.color_pair(4) | curses.A_BOLD)
+            safe_addstr(self.app.stdscr, row, 1, " FFmpeg errors: ", curses.color_pair(4) | curses.A_BOLD)
             row += 1
             with self.logs_lock:
                 error_lines = [l for l in self.logs if any(
@@ -512,7 +514,7 @@ class ProgressView:
                 )][-8:] or self.logs[-8:]
             for log_line in error_lines:
                 if row < height - 2:
-                    self.app.stdscr.addstr(row, 2, log_line[:width - 4], curses.color_pair(4) | curses.A_DIM)
+                    safe_addstr(self.app.stdscr, row, 2, log_line[: max(1, width - 4)], curses.color_pair(4) | curses.A_DIM)
                     row += 1
 
         # Footer
@@ -520,13 +522,13 @@ class ProgressView:
             footer = " [ENTER] Return | [?] Help | [C] Copy "
         else:
             footer = " [Q/ESC] Cancel | [?] Help | [C] Copy "
-        self.app.stdscr.addstr(height - 1, 0, footer.center(width)[:width - 1], curses.color_pair(3))
+        safe_addstr(self.app.stdscr, height - 1, 0, footer.center(max(1, width - 1)), curses.color_pair(3))
         self.app.stdscr.refresh()
 
     def handle_input(self, key):
         # [C] copy command — available always
         if key in (ord("c"), ord("C")):
-            cmd_str = " ".join(self.ffmpeg_cmd)
+            cmd_str = shlex.join(str(p) for p in self.ffmpeg_cmd)
             ok = copy_to_clipboard(cmd_str)
             self._copy_status = "Copied!" if ok else "Copy failed (no clipboard tool)"
             return
