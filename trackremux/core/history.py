@@ -18,10 +18,15 @@ def _history_dir() -> str:
     return d
 
 
+MAX_HISTORY_BYTES = 1024 * 1024  # Rotate history.log after 1 MB
+
+
 def save_command(cmd: list, source_file: str, output_file: str) -> None:
-    """Append a command entry to the history log."""
+    """Append a command entry to the history log (with 1 MB rotation)."""
     try:
         log_path = os.path.join(_history_dir(), "history.log")
+        if os.path.exists(log_path) and os.path.getsize(log_path) >= MAX_HISTORY_BYTES:
+            os.replace(log_path, log_path + ".1")
         timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         cmd_str = shlex.join(str(part) for part in cmd)
         entry = f"[{timestamp}] {source_file} → {output_file}\n{cmd_str}\n\n"

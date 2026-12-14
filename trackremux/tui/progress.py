@@ -37,7 +37,7 @@ def resolve_output_path(media_file, output_mode: OutputMode) -> str:
     elif output_mode == OutputMode.REMOTE:
         return os.path.join(source_dir, f"converted_{base_name}.mkv")
     elif output_mode == OutputMode.OVERWRITE:
-        return media_file.path  # Will be replaced atomically
+        return str(media_file.path)  # Will be replaced atomically
     return os.path.join(os.getcwd(), f"converted_{base_name}.mkv")
 
 
@@ -53,7 +53,7 @@ def resolve_batch_output_path(media_file, output_mode: OutputMode, batch_source_
     OVERWRITE → <source_dir>/<original_name>  (same path, same name)
     """
     if output_mode == OutputMode.OVERWRITE:
-        return media_file.path
+        return str(media_file.path)
 
     dir_name = os.path.basename(os.path.normpath(batch_source_dir))
     base_name = os.path.splitext(media_file.filename)[0]
@@ -165,7 +165,7 @@ class ProgressView:
         self.back_view = back_view
         self.output_mode = output_mode
         self.convert_audio = convert_audio
-        self.logs = []
+        self.logs: list[str] = []
         self.logs_lock = threading.Lock()
         self.done = False
         self.cancelled = False
@@ -176,7 +176,7 @@ class ProgressView:
         self.process = None
         self._current_seconds = 0.0  # tracks out_time for ETA
         self._copy_status = ""  # clipboard feedback
-        self.codec_attempts = []  # list of str like ["TrueHD 7.1 → OK"] for display
+        self.codec_attempts: list[str] = []  # list of str like ["TrueHD 7.1 → OK"] for display
         self.current_codec_label = ""  # what we're trying right now
 
         # Timing
@@ -232,7 +232,6 @@ class ProgressView:
         self.thread = threading.Thread(target=self._run_conversion)
         self.thread.daemon = True
         self.thread.start()
-
 
     def _run_conversion(self):
         try:
@@ -500,8 +499,17 @@ class ProgressView:
         safe_addstr(self.app.stdscr, row, 0, time_status.center(width), attr)
         row += 1
 
-        # [C] hint (replaces full command dump)
-        safe_addstr(self.app.stdscr, row, 0, " [C] Copy ffmpeg command to clipboard ".center(width), curses.A_DIM)
+        # [C] hint (replaces full command dump) + copy feedback
+        copy_hint = " [C] Copy ffmpeg command to clipboard "
+        if self._copy_status:
+            copy_hint = f" {copy_hint.strip()}  —  {self._copy_status} "
+        safe_addstr(
+            self.app.stdscr,
+            row,
+            0,
+            copy_hint.center(width),
+            curses.color_pair(2) if self._copy_status else curses.A_DIM,
+        )
         row += 2
 
         # On failure: show last error lines from the ffmpeg log
@@ -509,9 +517,11 @@ class ProgressView:
             safe_addstr(self.app.stdscr, row, 1, " FFmpeg errors: ", curses.color_pair(4) | curses.A_BOLD)
             row += 1
             with self.logs_lock:
-                error_lines = [l for l in self.logs if any(
-                    kw in l.lower() for kw in ("error", "invalid", "failed", "no such", "unable")
-                )][-8:] or self.logs[-8:]
+                error_lines = [
+                    line_txt
+                    for line_txt in self.logs
+                    if any(kw in line_txt.lower() for kw in ("error", "invalid", "failed", "no such", "unable"))
+                ][-8:] or self.logs[-8:]
             for log_line in error_lines:
                 if row < height - 2:
                     safe_addstr(self.app.stdscr, row, 2, log_line[: max(1, width - 4)], curses.color_pair(4) | curses.A_DIM)
@@ -540,13 +550,13 @@ class ProgressView:
         if self.done:
             # Pass success status back to TrackEditor
             self.back_view.status_message = self.status
-            
+
             # If successful, trigger a metadata refresh on the explorer so the browser stays in sync
             if self.success and hasattr(self.back_view, "back_view"):
                 explorer = self.back_view.back_view
                 if hasattr(explorer, "refresh_metadata"):
                     explorer.refresh_metadata([self.media_file.filename])
-                    
+
             self.app.switch_view(self.back_view)
             return
 

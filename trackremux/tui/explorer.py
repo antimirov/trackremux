@@ -19,13 +19,10 @@ from .constants import (
     KEY_A_UPPER,
     KEY_B_LOWER,
     KEY_B_UPPER,
-    KEY_C_UPPER,
     KEY_D_LOWER,
     KEY_D_UPPER,
     KEY_ENTER,
     KEY_ESC,
-    KEY_F_LOWER,
-    KEY_F_UPPER,
     KEY_M_LOWER,
     KEY_M_UPPER,
     KEY_N_LOWER,
@@ -62,7 +59,8 @@ class FileExplorer:
         self.path = os.path.abspath(path)
         self.back_view = back_view
         self.confirming_quit = False
-        self.back_view = back_view
+        self.searching = False
+        self.search_query = ""
 
         # Initialize empty lists for async loading
         self.dirs = []
@@ -301,7 +299,7 @@ class FileExplorer:
                     self.metadata[f].probed = False
             full_path = os.path.join(self.path, f)
             tasks.append((full_path, lambda p, m, fname=f: self._on_probe_complete(fname, m)))
-        
+
         if tasks:
             self.app.scanner.add_priority_items(tasks, force=True)
 
@@ -362,7 +360,6 @@ class FileExplorer:
                 self.metadata[f"{filename}_has_converted"] = True
                 self.metadata[f"{filename}_output_path"] = output_path
 
-
     def _scan_directory(self):
         extensions = (".mkv", ".mp4", ".avi", ".mov", ".m4v")
         dirs, files = [], []
@@ -394,7 +391,6 @@ class FileExplorer:
     def _get_items_separated(self):
         dirs, files, _, _ = self._scan_directory()
         return dirs, files
-
 
     def _prioritize_visible(self, force=False):
         """Re-submit visible unprobed files to the front of the scanner queue."""
@@ -489,11 +485,18 @@ class FileExplorer:
 
         return dirs + files
 
+    def _get_filtered_items(self):
+        items = self._get_sorted_files()
+        if self.search_query:
+            q = self.search_query.lower()
+            items = [item for item in items if q in item.lower()]
+        return items
+
     def draw(self):
         self.app.stdscr.erase()
         height, width = self.app.stdscr.getmaxyx()
 
-        sorted_files = self._get_sorted_files()
+        sorted_files = self._get_filtered_items()
 
         # Header
         self.app.stdscr.attron(curses.color_pair(1) | curses.A_BOLD)
@@ -595,6 +598,17 @@ class FileExplorer:
             self.app.stdscr, 1, 0, headers[: max(1, width - 1)].ljust(max(1, width - 1)), curses.A_BOLD | curses.A_UNDERLINE
         )
 
+        if self.searching or self.search_query:
+            cursor_ch = "_" if self.searching else ""
+            search_line = f" Filter: /{self.search_query}{cursor_ch}  ({len(sorted_files)} matches)   [ESC] Clear "
+            safe_addstr(
+                self.app.stdscr,
+                2,
+                0,
+                search_line[: max(1, width - 1)].ljust(max(1, width - 1)),
+                curses.color_pair(3) | (curses.A_BOLD if self.searching else curses.A_DIM),
+            )
+
         # File List
         list_height = max(1, height - 5)
 
@@ -674,12 +688,12 @@ class FileExplorer:
                         audio_size_mb += (t.bit_rate * media.duration) / 8 / 1024 / 1024
                         if getattr(t, "bit_rate_is_estimated", False):
                             any_estimated = True
-                
+
                 langs = ",".join([t.display_language for t in audio_tracks if t.display_language]) or "und"
                 size_mb = media.size_bytes / 1024 / 1024
 
                 size_str = format_size(size_mb, precision=1)
-                
+
                 # Format audio size with ~ if any track size is estimated
                 a_size_val = format_size(audio_size_mb, precision=1).replace(" ", "")
                 if any_estimated:
@@ -732,9 +746,6 @@ class FileExplorer:
                                     return
 
                                 try:
-                                    from ..core.converter import MediaConverter
-                                    from ..core.probe import MediaProbe
-
                                     ex_media = MediaProbe.probe_cached(path)
                                     is_t = False
                                     for ex_track in ex_media.tracks:
@@ -760,8 +771,6 @@ class FileExplorer:
                                 except Exception:
                                     pass
 
-                            import threading
-
                             threading.Thread(target=_probe_badge, daemon=True).start()
 
                 # Format appropriately: DTS is 4 chars, DTS>AC3 is 7 chars.
@@ -769,7 +778,7 @@ class FileExplorer:
 
                 full_path = os.path.join(self.path, filename)
                 q_status = queued_paths.get(full_path)
-                
+
                 attr_override = None
                 if q_status == "running":
                     pct_str = ""
@@ -917,8 +926,30 @@ class FileExplorer:
 
     def handle_input(self, key):
         height, width = self.app.stdscr.getmaxyx()
-        sorted_files = self._get_sorted_files()
+        sorted_files = self._get_filtered_items()
         list_height = max(1, height - 5)
+
+        if self.searching:
+            if key == KEY_ESC:
+                self.searching = False
+                self.search_query = ""
+                self.selected_idx = 0
+                self.scroll_idx = 0
+            elif key == KEY_ENTER:
+                self.searching = False
+            elif key in (curses.KEY_BACKSPACE, 127, 8):
+                self.search_query = self.search_query[:-1]
+                self.selected_idx = 0
+                self.scroll_idx = 0
+            elif 32 <= key <= 126:
+                self.search_query += chr(key)
+                self.selected_idx = 0
+                self.scroll_idx = 0
+            return
+
+        if key == ord("/"):
+            self.searching = True
+            return
 
         if self.confirming_quit:
             if key in (ord('y'), ord('Y'), KEY_ENTER):
@@ -930,6 +961,11 @@ class FileExplorer:
             return
 
         if key in (KEY_Q_LOWER, KEY_Q_UPPER, KEY_ESC, KEY_CTRL_C):
+            if self.search_query and key == KEY_ESC:
+                self.search_query = ""
+                self.selected_idx = 0
+                self.scroll_idx = 0
+                return
             if self.back_view:
                 self.app.switch_view(self.back_view)
             else:
@@ -938,7 +974,7 @@ class FileExplorer:
                 if active_tasks and not self.confirming_quit:
                     self.confirming_quit = True
                     return
-                
+
                 if self.app.mouse_enabled:
                     self.app.toggle_mouse()
                 self.app.switch_view(None)
@@ -1091,7 +1127,7 @@ class FileExplorer:
                                 self.handle_input(key_code)
                                 return
 
-            except:
+            except Exception:
                 pass
         elif key == KEY_ENTER:  # Enter
             if sorted_files:

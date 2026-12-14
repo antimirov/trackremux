@@ -12,18 +12,18 @@ HELP_CONTENT = {
     "FileExplorer": """
 [ Media Browser ] -- Your library at a glance.
 
-This screen scans your directories to find video files and analyzes their 
-track layouts. Use it to find files that are bloated with unwanted tracks 
+This screen scans your directories to find video files and analyzes their
+track layouts. Use it to find files that are bloated with unwanted tracks
 or incompatible audio formats.
 
 [ CONCEPTS ]
-- SCANNING: TrackRemux scans your files in the background. It prioritizes 
+- SCANNING: TrackRemux scans your files in the background. It prioritizes
   whatever is currently visible on your screen.
 - GREEN SIZE: Means the file is a converted_* output file.
 - CYAN SIZE: Means a converted counterpart already exists for this source file.
-- BADGES (THD, DTS, PCM): High-quality audio formats that might not play 
+- BADGES (THD, DTS, PCM): High-quality audio formats that might not play
   on all devices. Use the [D] filter to find them.
-- [B]ATCH: If similar files (like TV episodes) are found, group them to 
+- [B]ATCH: If similar files (like TV episodes) are found, group them to
   apply the same settings to all at once.
 
 [ KEYBOARD SHORTCUTS ]
@@ -48,21 +48,21 @@ Vibe coded on a Friday evening. "I'll just add one more thing" — every Saturda
     "TrackEditor": """
 [ Track Editor ] -- Precise control for remuxing.
 
-This is where you decide exactly what stays and what goes. Remuxing is 
+This is where you decide exactly what stays and what goes. Remuxing is
 lossless (no quality loss), extremely fast, and saves space.
 
 [ CONCEPTS ]
-- REMUXING: We copy the audio/video streams exactly as they are into a 
+- REMUXING: We copy the audio/video streams exactly as they are into a
   new container, skipping the ones you unselected.
-- [C]ONDITIONING: This flattens high-bitrate audio (DTS-HD, TrueHD) to 
-  universally compatible EAC3 or AC3. Essential for older Smart TVs 
+- [C]ONDITIONING: This flattens high-bitrate audio (DTS-HD, TrueHD) to
+  universally compatible EAC3 or AC3. Essential for older Smart TVs
   or home theaters that don't support HD audio.
-- [L]ANGUAGE: If a track is marked as 'und' (unknown), you can fix it 
+- [L]ANGUAGE: If a track is marked as 'und' (unknown), you can fix it
   here so your media player recognizes it correctly.
-- [D]ONOR: Import an audio track from a DIFFERENT file. Useful for 
-  hybrid remuxes (e.g., matching a high-quality video with a specific 
+- [D]ONOR: Import an audio track from a DIFFERENT file. Useful for
+  hybrid remuxes (e.g., matching a high-quality video with a specific
   localized dub from another release).
-- TRACK REORDERING: Use Shift+Arrow to move tracks. The first audio and 
+- TRACK REORDERING: Use Shift+Arrow to move tracks. The first audio and
   subtitle tracks will be the 'default' in most players.
 
 [ KEYBOARD SHORTCUTS ]
@@ -84,12 +84,12 @@ lossless (no quality loss), extremely fast, and saves space.
     "BatchSelectorView": """
 [ Batch Selector ] -- Save time with automation.
 
-When multiple files (like TV episodes) share the same track structure, 
+When multiple files (like TV episodes) share the same track structure,
 TrackRemux groups them here.
 
 [ WHY BATCH? ]
-Instead of editing 24 episodes one by one, you edit a 'Template' file, 
-and TrackRemux identifies the same tracks in every other episode 
+Instead of editing 24 episodes one by one, you edit a 'Template' file,
+and TrackRemux identifies the same tracks in every other episode
 automatically—even if the internal ID numbers differ.
 
 [ HOW TO USE ]
@@ -106,7 +106,7 @@ The application is now remuxing all files in your batch one by one.
 - BATCH ETA: An estimate of when the entire season will be finished.
 - Q / ESC: Cancels the batch safely after the current file finishes.
 
-You can still use [C] to copy the ffmpeg command of the current file 
+You can still use [C] to copy the ffmpeg command of the current file
 if you want to inspect what's happening under the hood.
 """,
     "ProgressView": """
@@ -116,7 +116,7 @@ if you want to inspect what's happening under the hood.
 - SIZE: You can see the estimated final size vs. the current progress.
 - ETA: Calculated based on processing speed.
 
-On completion, you'll see a summary of the operation and any 
+On completion, you'll see a summary of the operation and any
 automatic fallbacks that occurred during audio conditioning.
 """,
     "QueueView": """
@@ -141,7 +141,7 @@ class HelpView:
         self.view_name = view_name
         self.back_view = back_view
         self.scroll_y = 0
-        
+
         # Get content or fallback
         raw_text = HELP_CONTENT.get(view_name, "No help available for this screen.")
         # Split into lines for scrolling
@@ -169,7 +169,7 @@ class HelpView:
             try:
                 stripped = line.strip()
                 # Section headers like [ CONCEPTS ] or [ KEYBOARD SHORTCUTS ]
-                if stripped.startswith("[") and stripped.endswith("]") and not "-" in stripped[:3]:
+                if stripped.startswith("[") and stripped.endswith("]") and "-" not in stripped[:3]:
                     attr = curses.color_pair(3) | curses.A_BOLD
                 # Lines with keyboard hints like "- SPACE: ..." or "- [C] ..."
                 elif stripped.startswith("- "):

@@ -15,8 +15,6 @@ from .progress import atomic_finalize, resolve_batch_output_path, resolve_stagin
 from .ui_helpers import safe_addstr
 
 
-
-
 class BatchProgressView:
     def __init__(
         self,
@@ -64,7 +62,6 @@ class BatchProgressView:
         self.thread = threading.Thread(target=self._run_batch)
         self.thread.daemon = True
         self.thread.start()
-
 
     def _apply_template(self, target_file):
         """Apply template selection/order/languages cleanly via BatchDetector."""
@@ -160,7 +157,7 @@ class BatchProgressView:
         if self.process and self.process.poll() is None:
             try:
                 self.process.terminate()
-            except:
+            except Exception:
                 pass
         self.cancelled = True
         self.status = "Cancelling Batch..."
@@ -211,7 +208,6 @@ class BatchProgressView:
 
                     if self.percent == 100 and key != "progress":
                         self.percent = 99
-
 
         if line.startswith("frame="):
             self.frame_status = line
@@ -272,6 +268,8 @@ class BatchProgressView:
                 safe_addstr(self.app.stdscr, y + 4, 0, eta_str.center(width), curses.color_pair(3))
 
         safe_addstr(self.app.stdscr, y + 5, 0, self.status.center(width), curses.color_pair(3))
+        if self._copy_status:
+            safe_addstr(self.app.stdscr, y + 6, 0, f" {self._copy_status} ".center(width), curses.color_pair(2))
 
         # History/Results
         res_y = y + 8
@@ -300,9 +298,10 @@ class BatchProgressView:
     def handle_input(self, key):
         # [C] copy last command — available always
         if key in (ord("c"), ord("C")):
-            if self.current_file:
+            target_file = self.current_file or self.template_media
+            if target_file:
                 last_cmd = MediaConverter.build_ffmpeg_command(
-                    self.current_file,
+                    target_file,
                     "<output>",
                     convert_audio=self.convert_audio,
                 )
@@ -317,12 +316,12 @@ class BatchProgressView:
         if self.done:
             if key not in (curses.KEY_ENTER, 10, 13, KEY_ESC, KEY_Q_LOWER, KEY_Q_UPPER):
                 return
-            
+
             # Navigate back, skipping the intermediate Editor if possible
             target = self.back_view
             if hasattr(target, "back_view") and target.back_view:
                 target = target.back_view
-            
+
             # Find the explorer for the refresh call
             explorer = target
             if explorer.__class__.__name__ == "BatchSelectorView":
@@ -337,4 +336,3 @@ class BatchProgressView:
 
         if key in (KEY_Q_LOWER, KEY_Q_UPPER, KEY_ESC):
             self.cancel()
-

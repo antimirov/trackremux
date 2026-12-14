@@ -6,10 +6,11 @@ from typing import Optional
 from .queue import QueueManager, QueuedTask
 from .converter import MediaConverter
 from .history import save_command
-from .models import OutputMode
 from ..tui.progress import resolve_output_path, resolve_staging_path, atomic_finalize
 
+
 logger = logging.getLogger(__name__)
+
 
 class QueueWorker:
     """Background worker that processes pending tasks in the queue."""
@@ -20,7 +21,7 @@ class QueueWorker:
         self.current_task: Optional[QueuedTask] = None
         self.current_process = None
         self.on_task_completed = None  # Callback for successful completion
-        
+
         # Real-time progress state
         self.percent = 0
         self.status_line = ""
@@ -33,7 +34,7 @@ class QueueWorker:
         self._stop_event.clear()
         self._thread = threading.Thread(target=self._run_loop, daemon=True)
         self._thread.start()
-        
+
     def stop(self):
         self._stop_event.set()
         p = self.current_process
@@ -42,12 +43,12 @@ class QueueWorker:
                 p.terminate()
             except Exception:
                 pass
-            
+
             # Wait up to 1.5 seconds for it to exit gracefully
             start_time = time.time()
             while p.poll() is None and (time.time() - start_time) < 1.5:
                 time.sleep(0.05)
-                
+
             # If it's still running, send SIGKILL forcefully
             if p.poll() is None:
                 try:
@@ -61,7 +62,7 @@ class QueueWorker:
 
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=3.0)
-        
+
     def is_running(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
 
@@ -71,7 +72,7 @@ class QueueWorker:
             if not task:
                 time.sleep(1.0)
                 continue
-                
+
             self._process_task(task)
 
     def _process_task(self, task: QueuedTask):
@@ -79,15 +80,15 @@ class QueueWorker:
         self.percent = 0
         self.status_line = "Starting..."
         self.qm.update_task_status(task.id, "running")
-        
+
         try:
             media_file = task.get_media_file()
             output_mode = task.get_output_mode()
-            
+
             # Reconstruct total frames for progress
             self.total_frames = 0
             for track in media_file.tracks:
-                if track.codec_type == "video" and getattr(track, "nb_frames", 0):
+                if track.codec_type == "video" and track.nb_frames:
                     self.total_frames = max(self.total_frames, track.nb_frames)
 
             output_path = resolve_output_path(media_file, output_mode)
@@ -125,7 +126,7 @@ class QueueWorker:
                     self.on_task_completed(task)
             else:
                 self.qm.update_task_status(task.id, "failed", f"Process exited with code {returncode}")
-                
+
         except Exception as e:
             logger.error(f"Task {task.id} failed: {e}")
             self.qm.update_task_status(task.id, "failed", str(e))
@@ -136,7 +137,7 @@ class QueueWorker:
     def _update_progress(self, line: str, duration: float, estimated_size_mb: float = 0.0):
         if not line:
             return
-            
+
         if "=" in line:
             parts = line.split("=", 1)
             if len(parts) == 2:

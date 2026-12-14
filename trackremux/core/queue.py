@@ -22,6 +22,7 @@ logger = logging.getLogger(__name__)
 _TRACK_FIELDS = {f.name for f in dataclasses.fields(Track)}
 _MEDIA_FIELDS = {f.name for f in dataclasses.fields(MediaFile)} - {"tracks"}
 
+
 @dataclass
 class QueuedTask:
     """Represents a single remux operation in the queue."""
@@ -53,7 +54,7 @@ class QueuedTask:
         kwargs = {k: v for k, v in self.media_file_dict.items() if k in _MEDIA_FIELDS}
         kwargs["tracks"] = tracks
         return MediaFile(**kwargs)
-        
+
     def get_output_mode(self) -> OutputMode:
         return OutputMode(self.output_mode)
 
@@ -208,23 +209,23 @@ class QueueManager:
             my_pid = os.getpid()
             for t in self._tasks:
                 if t.status in ("pending", "running"):
-                    # If it's a running task but the owner process is dead, 
-                    # we must have crashed or been force-quit. 
+                    # If it's a running task but the owner process is dead,
+                    # we must have crashed or been force-quit.
                     # Before adopting, kill the orphaned ffmpeg process if it exists.
                     if t.status == "running" and t.owner_pid is not None and not self._is_owner_alive(t.owner_pid):
                         if t.ffmpeg_pid is not None and self._is_pid_running(t.ffmpeg_pid):
                             try:
                                 logger.info(f"Killing orphaned ffmpeg process {t.ffmpeg_pid} for task {t.id}")
-                                os.kill(t.ffmpeg_pid, 9) # SIGKILL
+                                os.kill(t.ffmpeg_pid, 9)  # SIGKILL
                             except OSError:
                                 pass
-                        
+
                         t.status = "pending"
                         t.owner_pid = my_pid
                         t.ffmpeg_pid = None
                         self._save_unlocked()
                         return t
-                        
+
                     if t.status == "pending":
                         # Take task if:
                         # 1. We own it

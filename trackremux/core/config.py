@@ -92,12 +92,12 @@ class AppConfig:
         for t in media_file.tracks:
             if t.codec_type == "video":
                 continue
-            
+
             # 1. Base language decision
             lang = t.language or "und"
             decision = self._should_keep(lang)
             target_enabled = decision if decision is not None else t.enabled
-            
+
             # 2. Rule-based exclusions (Commentary, Description, SDH)
             if self.discard_commentaries and t.is_commentary:
                 target_enabled = False
@@ -105,7 +105,7 @@ class AppConfig:
                 target_enabled = False
             if self.discard_sdh and t.codec_type == "subtitle" and t.is_sdh:
                 target_enabled = False
-                
+
             states[t.index] = target_enabled
 
         if self.prefer_ac3_over_hd:
@@ -115,7 +115,7 @@ class AppConfig:
                 if t.codec_type == "audio" and states.get(t.index, t.enabled):
                     lang = t.language or "und"
                     enabled_audio_by_lang[lang].append(t)
-            
+
             from .converter import MediaConverter
             for lang, tracks in enabled_audio_by_lang.items():
                 # Only prefer AC3 if there is a *main* (default) AC3 track,

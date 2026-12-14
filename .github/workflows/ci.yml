@@ -19,10 +19,18 @@ jobs:
           enable-cache: true
 
       - name: Install dependencies
-        run: uv sync --no-dev
+        run: uv sync --group dev
 
       - name: Compile check
         run: uv run python -m compileall -q trackremux
+
+      - name: Lint and type check
+        run: |
+          uv run flake8 trackremux tests
+          uv run mypy trackremux
+
+      - name: Unit tests
+        run: uv run python -m unittest discover -s tests -v
 
       - name: CLI smoke check
         run: uv run trackremux --version
