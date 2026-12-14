@@ -5,6 +5,7 @@ from typing import Optional
 
 from .queue import QueueManager, QueuedTask
 from .converter import MediaConverter
+from .history import save_command
 from .models import OutputMode
 from ..tui.progress import resolve_output_path, resolve_staging_path, atomic_finalize
 
@@ -91,35 +92,39 @@ class QueueWorker:
 
             output_path = resolve_output_path(media_file, output_mode)
             staging_output = resolve_staging_path(output_path)
-            
-            from .config import AppConfig
-            config = AppConfig.load()
-            
-            self.current_process = MediaConverter.convert(
-                media_file, staging_output, task.convert_audio
-            )
-            task.ffmpeg_pid = self.current_process.pid
-            self.qm.save()
-            
+
             estimated_size_mb = MediaConverter.estimate_output_size(media_file, task.convert_audio) / 1024 / 1024
-            
-            for line in self.current_process.stdout:
-                if self._stop_event.is_set():
-                    break
-                self._update_progress(line.strip(), media_file.duration, estimated_size_mb)
-                
-            if self._stop_event.is_set():
+
+            def _on_attempt_start(_overrides, _cmd, label):
+                self.percent = 0
+                self.status_line = f"Encoding: {label}..." if task.convert_audio else "Remuxing..."
+
+            def _on_process_started(proc):
+                self.current_process = proc
+                self.qm.set_task_ffmpeg_pid(task.id, proc.pid)
+
+            success, returncode, last_cmd, cancelled = MediaConverter.run_with_fallback(
+                media_file,
+                staging_output,
+                convert_audio=task.convert_audio,
+                is_cancelled=self._stop_event.is_set,
+                on_attempt_start=_on_attempt_start,
+                on_process_started=_on_process_started,
+                on_line=lambda ln: self._update_progress(ln.strip(), media_file.duration, estimated_size_mb),
+            )
+
+            if cancelled:
                 self.qm.update_task_status(task.id, "pending")
                 return
-                
-            self.current_process.wait()
-            if self.current_process.returncode == 0:
+
+            if success:
                 atomic_finalize(staging_output, output_path, output_mode)
+                save_command(last_cmd, media_file.path, output_path)
                 self.qm.update_task_status(task.id, "completed")
                 if self.on_task_completed:
                     self.on_task_completed(task)
             else:
-                self.qm.update_task_status(task.id, "failed", f"Process exited with code {self.current_process.returncode}")
+                self.qm.update_task_status(task.id, "failed", f"Process exited with code {returncode}")
                 
         except Exception as e:
             logger.error(f"Task {task.id} failed: {e}")

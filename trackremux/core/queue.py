@@ -1,15 +1,26 @@
+import dataclasses
 import json
-import os
-import threading
-from dataclasses import dataclass, field, asdict
-from typing import List, Dict, Any, Optional
-from datetime import datetime
-from uuid import uuid4
 import logging
+import os
+import tempfile
+import threading
+from contextlib import contextmanager
+from dataclasses import dataclass, field, asdict
+from datetime import datetime
+from typing import List, Dict, Any, Optional
+from uuid import uuid4
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None  # type: ignore[assignment]
 
 from .models import MediaFile, Track, OutputMode
 
 logger = logging.getLogger(__name__)
+
+_TRACK_FIELDS = {f.name for f in dataclasses.fields(Track)}
+_MEDIA_FIELDS = {f.name for f in dataclasses.fields(MediaFile)} - {"tracks"}
 
 @dataclass
 class QueuedTask:
@@ -35,12 +46,12 @@ class QueuedTask:
 
     def get_media_file(self) -> MediaFile:
         """Reconstruct the MediaFile object from the dictionary."""
-        tracks = []
-        for track_dict in self.media_file_dict.get('tracks', []):
-            tracks.append(Track(**track_dict))
-            
-        kwargs = self.media_file_dict.copy()
-        kwargs['tracks'] = tracks
+        tracks = [
+            Track(**{k: v for k, v in td.items() if k in _TRACK_FIELDS})
+            for td in self.media_file_dict.get("tracks", [])
+        ]
+        kwargs = {k: v for k, v in self.media_file_dict.items() if k in _MEDIA_FIELDS}
+        kwargs["tracks"] = tracks
         return MediaFile(**kwargs)
         
     def get_output_mode(self) -> OutputMode:
@@ -64,46 +75,90 @@ class QueueManager:
                 os.makedirs(config_dir, exist_ok=True)
                 self.queue_file_path = os.path.join(config_dir, "queue.json")
             else:
+                parent = os.path.dirname(os.path.abspath(queue_file_path))
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
                 self.queue_file_path = queue_file_path
-                
+
+            self._lock_file_path = self.queue_file_path + ".lock"
             self._tasks: List[QueuedTask] = []
             self.load()
             self.clean_stale_tasks()
 
+    @contextmanager
+    def _interprocess_lock(self):
+        """Serialize queue.json read-modify-write across multiple trackremux processes."""
+        if fcntl is None:
+            yield
+            return
+        lock_fh = open(self._lock_file_path, "a+", encoding="utf-8")
+        try:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            yield
+        finally:
+            try:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+            finally:
+                lock_fh.close()
+
+    def _load_unlocked(self):
+        if not os.path.exists(self.queue_file_path):
+            self._tasks = []
+            return
+        try:
+            with open(self.queue_file_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                self._tasks = [QueuedTask.from_dict(t) for t in data]
+        except Exception as e:
+            logger.error(f"Failed to load queue file: {e}")
+            self._tasks = []
+
+    def _save_unlocked(self):
+        temp_path = None
+        try:
+            parent = os.path.dirname(os.path.abspath(self.queue_file_path))
+            os.makedirs(parent, exist_ok=True)
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=parent,
+                prefix=".queue_",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp:
+                temp_path = tmp.name
+                json.dump([t.to_dict() for t in self._tasks], tmp, indent=2)
+                tmp.flush()
+                os.fsync(tmp.fileno())
+            os.replace(temp_path, self.queue_file_path)
+            temp_path = None
+        except Exception as e:
+            logger.error(f"Failed to save queue file: {e}")
+        finally:
+            if temp_path and os.path.exists(temp_path):
+                try:
+                    os.remove(temp_path)
+                except OSError:
+                    pass
 
     def load(self):
         """Load the queue from disk."""
-        with self.lock:
-            if not os.path.exists(self.queue_file_path):
-                self._tasks = []
-                return
-
-            try:
-                with open(self.queue_file_path, 'r', encoding='utf-8') as f:
-                    data = json.load(f)
-                    self._tasks = [QueuedTask.from_dict(t) for t in data]
-            except Exception as e:
-                logger.error(f"Failed to load queue file: {e}")
-                self._tasks = []
+        with self.lock, self._interprocess_lock():
+            self._load_unlocked()
 
     def save(self):
         """Save the current queue to disk atomically."""
-        with self.lock:
-            try:
-                temp_path = self.queue_file_path + ".tmp"
-                with open(temp_path, 'w', encoding='utf-8') as f:
-                    json.dump([t.to_dict() for t in self._tasks], f, indent=2)
-                os.replace(temp_path, self.queue_file_path)
-            except Exception as e:
-                logger.error(f"Failed to save queue file: {e}")
+        with self.lock, self._interprocess_lock():
+            self._save_unlocked()
 
     def add_task(self, media_file: MediaFile, output_mode: OutputMode, convert_audio: bool) -> QueuedTask:
         """Add a new task to the queue."""
-        with self.lock:
+        with self.lock, self._interprocess_lock():
+            self._load_unlocked()
             task = QueuedTask.create(media_file, output_mode, convert_audio)
             task.owner_pid = os.getpid()
             self._tasks.append(task)
-            self.save()
+            self._save_unlocked()
             return task
 
     def get_tasks(self, status: Optional[str] = None) -> List[QueuedTask]:
@@ -123,7 +178,8 @@ class QueueManager:
 
     def get_next_pending(self) -> Optional[QueuedTask]:
         """Get the next pending task, if any, that belongs to this instance or is abandoned."""
-        with self.lock:
+        with self.lock, self._interprocess_lock():
+            self._load_unlocked()
             my_pid = os.getpid()
             for t in self._tasks:
                 if t.status in ("pending", "running"):
@@ -141,7 +197,7 @@ class QueueManager:
                         t.status = "pending"
                         t.owner_pid = my_pid
                         t.ffmpeg_pid = None
-                        self.save()
+                        self._save_unlocked()
                         return t
                         
                     if t.status == "pending":
@@ -153,7 +209,7 @@ class QueueManager:
                             # If it's abandoned, we take ownership
                             if t.owner_pid != my_pid:
                                 t.owner_pid = my_pid
-                                self.save()
+                                self._save_unlocked()
                             return t
             return None
 
@@ -182,7 +238,8 @@ class QueueManager:
     def clean_stale_tasks(self):
         """Reset any tasks marked as running that belong to dead or non-trackremux processes,
         or that belong to our own PID from a previous launch on startup."""
-        with self.lock:
+        with self.lock, self._interprocess_lock():
+            self._load_unlocked()
             my_pid = os.getpid()
             changed = False
             for t in self._tasks:
@@ -202,12 +259,22 @@ class QueueManager:
                         t.ffmpeg_pid = None
                         changed = True
             if changed:
-                self.save()
+                self._save_unlocked()
 
+    def set_task_ffmpeg_pid(self, task_id: str, ffmpeg_pid: Optional[int]) -> None:
+        """Persist the active ffmpeg PID for a task safely under locks."""
+        with self.lock, self._interprocess_lock():
+            self._load_unlocked()
+            for t in self._tasks:
+                if t.id == task_id:
+                    t.ffmpeg_pid = ffmpeg_pid
+                    self._save_unlocked()
+                    return
 
     def update_task_status(self, task_id: str, status: str, error_message: Optional[str] = None):
         """Update a task's status and optionally its error message."""
-        with self.lock:
+        with self.lock, self._interprocess_lock():
+            self._load_unlocked()
             for t in self._tasks:
                 if t.id == task_id:
                     t.status = status
@@ -218,17 +285,19 @@ class QueueManager:
                         t.owner_pid = None
                     elif status == "pending":
                         t.ffmpeg_pid = None
-                    self.save()
+                    self._save_unlocked()
                     return
-                    
+
     def remove_task(self, task_id: str):
         """Remove a task from the queue."""
-        with self.lock:
+        with self.lock, self._interprocess_lock():
+            self._load_unlocked()
             self._tasks = [t for t in self._tasks if t.id != task_id]
-            self.save()
-            
+            self._save_unlocked()
+
     def clear_completed(self):
         """Remove all completed and failed tasks."""
-        with self.lock:
+        with self.lock, self._interprocess_lock():
+            self._load_unlocked()
             self._tasks = [t for t in self._tasks if t.status in ("pending", "running")]
-            self.save()
+            self._save_unlocked()
