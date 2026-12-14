@@ -81,20 +81,24 @@ class MediaConverter:
         # 1. Identify all unique source files and their offsets.
         # The main file is always index 0 with offset 0.
         # input_files: list of (path, offset_seconds)
-        input_files: list[tuple[str, float]] = [(media_file.path, 0.0)]
+        main_path = os.path.abspath(media_file.path)
+        input_files: list[tuple[str, float]] = [(main_path, 0.0)]
 
         # Helper to get or register input index for a path + offset.
         def get_input_index(path, offset: float = 0.0):
-            if path is None or path == media_file.path:
+            if path is None:
+                return 0
+            abs_path = os.path.abspath(path)
+            if abs_path == main_path:
                 return 0
             # Reuse existing entry if same path (take max offset seen for it).
             for idx, (p, _o) in enumerate(input_files):
-                if p == path:
+                if p == abs_path:
                     # Update offset to max, so a track's offset wins.
                     if abs(offset) > abs(_o):
-                        input_files[idx] = (path, offset)
+                        input_files[idx] = (abs_path, offset)
                     return idx
-            input_files.append((path, offset))
+            input_files.append((abs_path, offset))
             return len(input_files) - 1
 
         # 2. Build inputs part of the command.
@@ -155,7 +159,7 @@ class MediaConverter:
 
                 # Handling HD/Lossless audio transcoding metadata
                 if convert_audio and track.codec_name.lower() in MediaConverter.HD_CODECS:
-                    dts_audio_indices.append((audio_idx, track))
+                    dts_audio_indices.append((audio_idx, track, title))
                     # Title rewrite is handled below after selecting the exact attempt from fallback chain
 
                 elif title:
@@ -189,7 +193,7 @@ class MediaConverter:
 
         # 4. Codec selection
         cmd.extend(["-c", "copy"])
-        for a_idx, track in dts_audio_indices:
+        for a_idx, track, fallback_title in dts_audio_indices:
             # Determine which codec attempt to use
             chain = MediaConverter.get_audio_fallback_chain(track)
             if codec_overrides and a_idx in codec_overrides:
@@ -209,15 +213,16 @@ class MediaConverter:
             if attempt.get("strict_experimental"):
                 cmd.extend(["-strict", "experimental"])
 
-            # Rewrite track title to reflect new codec
+            # Rewrite track title to reflect new codec (or preserve language-enriched fallback title)
             title = track.tags.get("title", "")
             if title:
-                # Replace original codec name if present in title
                 new_title = re.sub(r"(?i)\b(?:dts(?:-hd(?:\s*ma)?)?|flac|truehd|pcm)\b", attempt["label"], title)
                 new_title = re.sub(
                     r"\b(?:1536|768)\s*kbps\b", f"{bitrate or ''}", new_title, flags=re.IGNORECASE
                 )
                 cmd.extend([f"-metadata:s:a:{a_idx}", f"title={new_title}"])
+            elif fallback_title:
+                cmd.extend([f"-metadata:s:a:{a_idx}", f"title={fallback_title} ({attempt['label']})"])
 
         cmd.append(output_path)
 

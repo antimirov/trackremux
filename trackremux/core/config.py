@@ -7,9 +7,17 @@ Falls back gracefully if the file is missing or malformed.
 
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, List, Optional
+
+try:
+    import tomllib  # Python 3.11+
+except ImportError:  # pragma: no cover - Python 3.10 fallback
+    tomllib = None  # type: ignore[assignment]
+
+from .languages import LANGUAGE_MAP
 
 if TYPE_CHECKING:
     from .models import MediaFile, Track
@@ -31,24 +39,31 @@ class AppConfig:
     discard_commentaries: bool = False
     discard_descriptions: bool = False
     discard_sdh: bool = False
+    load_error: Optional[str] = field(default=None, repr=False, compare=False)
 
     # ------------------------------------------------------------------ #
     # Persistence                                                          #
     # ------------------------------------------------------------------ #
 
     @classmethod
-    def load(cls) -> "AppConfig":
-        """Load config from disk.  Returns empty defaults if not found."""
-        if not os.path.exists(CONFIG_PATH):
+    def load(cls, path: Optional[str] = None) -> "AppConfig":
+        """Load config from disk. Returns defaults (with load_error set on parse failure)."""
+        target = path or CONFIG_PATH
+        if not os.path.exists(target):
             return cls()
         try:
-            return cls._parse_toml(CONFIG_PATH)
-        except Exception:
-            return cls()
+            return cls._parse_toml(target)
+        except Exception as exc:
+            cfg = cls()
+            cfg.load_error = str(exc)
+            return cfg
 
-    def save(self) -> None:
+    def save(self, path: Optional[str] = None) -> None:
         """Write config to disk (creates parent dirs as needed)."""
-        os.makedirs(CONFIG_DIR, exist_ok=True)
+        target = path or CONFIG_PATH
+        parent = os.path.dirname(os.path.abspath(target))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
         lines = [
             "[preferences]\n",
             f"keep_langs = {_fmt_list(self.keep_langs)}\n",
@@ -58,8 +73,9 @@ class AppConfig:
             f"discard_descriptions = {str(self.discard_descriptions).lower()}\n",
             f"discard_sdh = {str(self.discard_sdh).lower()}\n",
         ]
-        with open(CONFIG_PATH, "w", encoding="utf-8") as fh:
+        with open(target, "w", encoding="utf-8") as fh:
             fh.writelines(lines)
+        self.load_error = None
 
     @property
     def exists(self) -> bool:
@@ -133,28 +149,53 @@ class AppConfig:
             if t.index in states:
                 t.enabled = states[t.index]
 
+    @staticmethod
+    def _normalize_lang(lang: str) -> str:
+        norm = (lang or "").strip().lower()
+        return LANGUAGE_MAP.get(norm, norm)
+
     def _should_keep(self, lang: str) -> Optional[bool]:
         """Return True/False if the lang is covered by a rule, None otherwise."""
-        if self.keep_langs and lang in self.keep_langs:
+        norm_lang = self._normalize_lang(lang)
+        keep = {self._normalize_lang(x) for x in self.keep_langs if x.strip()}
+        discard = {self._normalize_lang(x) for x in self.discard_langs if x.strip()}
+        if keep and norm_lang in keep:
             return True
-        if self.discard_langs and lang in self.discard_langs:
+        if discard and norm_lang in discard:
             return False
         # If keep list has entries and this lang is NOT in it → discard
-        if self.keep_langs:
+        if keep:
             return False
         return None
 
     # ------------------------------------------------------------------ #
-    # TOML parsing (stdlib only, no third-party dep required)              #
+    # TOML parsing                                                         #
     # ------------------------------------------------------------------ #
 
     @classmethod
     def _parse_toml(cls, path: str) -> "AppConfig":
+        if tomllib is not None:
+            with open(path, "rb") as fh:
+                data = tomllib.load(fh)
+            prefs = data.get("preferences", data)
+            if not isinstance(prefs, dict):
+                raise ValueError("Invalid [preferences] section in config.toml")
+            return cls(
+                keep_langs=[str(x) for x in prefs.get("keep_langs", [])],
+                discard_langs=[str(x) for x in prefs.get("discard_langs", [])],
+                prefer_ac3_over_hd=bool(
+                    prefs.get("prefer_ac3_over_hd", prefs.get("prefer_ac3_over_dts", False))
+                ),
+                discard_commentaries=bool(prefs.get("discard_commentaries", False)),
+                discard_descriptions=bool(prefs.get("discard_descriptions", False)),
+                discard_sdh=bool(prefs.get("discard_sdh", False)),
+            )
+
         cfg = cls()
         with open(path, encoding="utf-8") as fh:
             for raw_line in fh:
-                line = raw_line.strip()
-                if not line or line.startswith("#") or line.startswith("["):
+                line = _strip_toml_comment(raw_line).strip()
+                if not line or line.startswith("["):
                     continue
                 if "=" not in line:
                     continue
@@ -177,8 +218,28 @@ class AppConfig:
 
 
 # ------------------------------------------------------------------ #
-# Tiny TOML helpers (avoid external dependencies)                     #
+# TOML helpers                                                         #
 # ------------------------------------------------------------------ #
+
+
+def _strip_toml_comment(line: str) -> str:
+    in_quote: Optional[str] = None
+    escaped = False
+    for idx, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and in_quote == '"':
+            escaped = True
+            continue
+        if ch in ('"', "'"):
+            if in_quote is None:
+                in_quote = ch
+            elif in_quote == ch:
+                in_quote = None
+        elif ch == "#" and in_quote is None:
+            return line[:idx]
+    return line
 
 
 def _parse_string_list(val: str) -> List[str]:
@@ -193,6 +254,6 @@ def _parse_string_list(val: str) -> List[str]:
 
 
 def _fmt_list(lst: List[str]) -> str:
-    """Format a Python list as a TOML inline array."""
-    inner = ", ".join(f'"{s}"' for s in lst)
+    """Format a Python list as a TOML inline array with proper escaping."""
+    inner = ", ".join(json.dumps(str(s), ensure_ascii=False) for s in lst)
     return f"[{inner}]"

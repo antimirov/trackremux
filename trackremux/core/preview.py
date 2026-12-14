@@ -64,7 +64,7 @@ class MediaPreview:
             "-ss",
             str(start_time),
             "-i",
-            file_path,
+            os.path.abspath(file_path),
             "-map",
             f"0:a:{track_index_in_type}",
             "-t",

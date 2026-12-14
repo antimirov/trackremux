@@ -2,6 +2,7 @@ import curses
 
 from .constants import KEY_ENTER, KEY_ESC, KEY_Q_LOWER, KEY_Q_UPPER, KEY_HELP, KEY_H_LOWER, KEY_H_UPPER
 from .help import HelpView
+from .ui_helpers import safe_addstr
 
 # Direct import.
 from .editor import TrackEditor
@@ -25,13 +26,13 @@ class BatchSelectorView:
         # Header
         title = " Select Batch Group "
         self.app.stdscr.attron(curses.color_pair(1) | curses.A_BOLD)
-        self.app.stdscr.addstr(0, 0, " " * width)
-        self.app.stdscr.addstr(0, (width - len(title)) // 2, title)
+        safe_addstr(self.app.stdscr, 0, 0, " " * width)
+        safe_addstr(self.app.stdscr, 0, max(0, (width - len(title)) // 2), title)
         self.app.stdscr.attroff(curses.color_pair(1) | curses.A_BOLD)
 
         # List
         y_offset = 2
-        max_display = height - 4
+        max_display = max(1, height - 4)
 
         batches = self.batches
         if self.selected_idx >= len(batches):
@@ -43,6 +44,8 @@ class BatchSelectorView:
         for i in range(start_idx, end_idx):
             batch = batches[i]
             y = y_offset + (i - start_idx)
+            if y >= height - 1:
+                break
 
             prefix = "> " if i == self.selected_idx else "  "
             attr = (
@@ -51,12 +54,16 @@ class BatchSelectorView:
 
             line = f"{prefix}{batch.name} {batch.display_fingerprint} ({batch.count} files)"
 
-            self.app.stdscr.addstr(y, 2, line[: width - 4], attr)
+            safe_addstr(self.app.stdscr, y, 2, line[: max(1, width - 4)], attr)
 
         # Footer
         footer = " [ENTER] Select | [?] Help | [Q/ESC] Back "
-        self.app.stdscr.addstr(
-            height - 1, 0, footer.center(width)[: width - 1], curses.color_pair(3)
+        safe_addstr(
+            self.app.stdscr,
+            height - 1,
+            0,
+            footer.center(max(1, width - 1)),
+            curses.color_pair(3),
         )
 
         self.app.stdscr.refresh()

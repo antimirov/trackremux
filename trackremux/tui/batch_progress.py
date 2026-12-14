@@ -1,8 +1,10 @@
 import curses
 import os
+import shlex
 import threading
 import time
 
+from ..core.batch import BatchDetector
 from ..core.converter import MediaConverter
 from ..core.history import copy_to_clipboard, save_command
 from ..core.models import OutputMode
@@ -10,6 +12,7 @@ from .constants import KEY_ESC, KEY_Q_LOWER, KEY_Q_UPPER, KEY_HELP, KEY_H_LOWER,
 from .formatters import format_duration
 from .help import HelpView
 from .progress import atomic_finalize, resolve_batch_output_path, resolve_staging_path
+from .ui_helpers import safe_addstr
 
 
 
@@ -64,52 +67,8 @@ class BatchProgressView:
 
 
     def _apply_template(self, target_file):
-        """Re-orders and configures tracks in target_file based on the template."""
-        # Split tracks by type to establish logical order (e.g. 1st audio, 2nd audio)
-        template_by_type = {
-            "video": [t for t in self.template_media.tracks if t.codec_type == "video"],
-            "audio": [t for t in self.template_media.tracks if t.codec_type == "audio"],
-            "subtitle": [t for t in self.template_media.tracks if t.codec_type == "subtitle"],
-        }
-        target_by_type = {
-            "video": [t for t in target_file.tracks if t.codec_type == "video"],
-            "audio": [t for t in target_file.tracks if t.codec_type == "audio"],
-            "subtitle": [t for t in target_file.tracks if t.codec_type == "subtitle"],
-        }
-
-        # Create a mapping from each template track object to its logical position (index in typed list)
-        tmpl_logical_pos = {}
-        for ctype, tracks in template_by_type.items():
-            for i, t in enumerate(tracks):
-                tmpl_logical_pos[id(t)] = (ctype, i)
-
-        new_tracks = []
-        for tmpl in self.template_media.tracks:
-            ctype, pos = tmpl_logical_pos[id(tmpl)]
-            
-            # Find the corresponding track in the target file by same type and position
-            target_typed_list = target_by_type.get(ctype, [])
-            if pos < len(target_typed_list):
-                t_track = target_typed_list[pos]
-                
-                # Apply metadata changes
-                t_track.enabled = tmpl.enabled
-                t_track.language = tmpl.language
-                t_track.tags = dict(tmpl.tags)
-                
-                new_tracks.append(t_track)
-
-        # If we successfully re-mapped all tracks, update the target file
-        if len(new_tracks) == len(target_file.tracks):
-            target_file.tracks = new_tracks
-        else:
-            # Absolute fallback: copy by index if logic fails
-            for i, t_track in enumerate(target_file.tracks):
-                if i < len(self.template_media.tracks):
-                    tmpl = self.template_media.tracks[i]
-                    t_track.enabled = tmpl.enabled
-                    t_track.language = tmpl.language
-                    t_track.tags = dict(tmpl.tags)
+        """Apply template selection/order/languages cleanly via BatchDetector."""
+        BatchDetector.apply_template(self.template_media, target_file)
 
     def _run_batch(self):
         try:
@@ -271,60 +230,57 @@ class BatchProgressView:
 
         # Header
         self.app.stdscr.attron(curses.color_pair(1) | curses.A_BOLD)
-        self.app.stdscr.addstr(0, 0, " " * width)
-        self.app.stdscr.addstr(0, 1, "[Q/ESC] CANCEL BATCH", curses.color_pair(5))
+        safe_addstr(self.app.stdscr, 0, 0, " " * width)
+        safe_addstr(self.app.stdscr, 0, 1, "[Q/ESC] CANCEL BATCH", curses.color_pair(5))
 
         title = f" Batch Processing: {self.batch_group.name} "
         if width > len(title) + 20:
-            self.app.stdscr.addstr(0, (width - len(title)) // 2, title)
+            safe_addstr(self.app.stdscr, 0, (width - len(title)) // 2, title)
         self.app.stdscr.attroff(curses.color_pair(1) | curses.A_BOLD)
 
         # Main Status
         y = 2
         progress_str = f" File {self.current_idx + 1} of {len(self.files_to_process)} "
-        self.app.stdscr.addstr(y, 1, progress_str, curses.A_BOLD)
+        safe_addstr(self.app.stdscr, y, 1, progress_str, curses.A_BOLD)
 
         if self.current_file:
             fname = os.path.basename(self.current_file.filename)
-            if len(fname) > width - 15:
-                fname = fname[: width - 18] + "..."
-            self.app.stdscr.addstr(
-                y + 1, 1, f" Current: {fname} ", curses.color_pair(2) | curses.A_BOLD
+            max_fn = max(10, width - 15)
+            if len(fname) > max_fn:
+                fname = fname[: max_fn - 3] + "..."
+            safe_addstr(
+                self.app.stdscr, y + 1, 1, f" Current: {fname} ", curses.color_pair(2) | curses.A_BOLD
             )
 
         # Bar
-        bar_width = min(60, width - 15)
+        bar_width = max(5, min(60, width - 15))
         filled = int(bar_width * self.percent / 100)
         bar = "[" + "=" * filled + " " * (bar_width - filled) + "]"
-        self.app.stdscr.addstr(
-            y + 3, 1, f" {bar} {self.percent}% ".center(width), curses.color_pair(3)
+        safe_addstr(
+            self.app.stdscr, y + 3, 0, f" {bar} {self.percent}% ".center(width), curses.color_pair(3)
         )
 
         # ETA and Speed
         elapsed = time.time() - self.start_time
-        if self.percent > 0 and not self.done:
-            batch_percent = (self.current_idx + self.percent / 100.0) / len(self.files_to_process)
-            total_est = elapsed / batch_percent
-            remaining = total_est - elapsed
-            files_per_min = (self.current_idx + self.percent / 100.0) / (elapsed / 60.0)
-            eta_str = f" Batch ETA: {format_duration(remaining)} | Speed: {files_per_min:.1f} files/min "
+        if self.percent > 0 and not self.done and elapsed > 0:
+            batch_percent = (self.current_idx + self.percent / 100.0) / max(1, len(self.files_to_process))
+            if batch_percent > 0:
+                total_est = elapsed / batch_percent
+                remaining = max(0.0, total_est - elapsed)
+                files_per_min = (self.current_idx + self.percent / 100.0) / (elapsed / 60.0)
+                eta_str = f" Batch ETA: {format_duration(remaining)} | Speed: {files_per_min:.1f} files/min "
+                safe_addstr(self.app.stdscr, y + 4, 0, eta_str.center(width), curses.color_pair(3))
 
-            self.app.stdscr.addstr(y + 4, 0, eta_str.center(width), curses.color_pair(3))
-
-        self.app.stdscr.addstr(y + 5, 1, self.status.center(width), curses.color_pair(3))
-
-
-        # Cleaned up raw ffmpeg logs to prevent visual UI clutter during batch runs
+        safe_addstr(self.app.stdscr, y + 5, 0, self.status.center(width), curses.color_pair(3))
 
         # History/Results
         res_y = y + 8
         max_res = height - res_y - 2
         if max_res > 0:
-            self.app.stdscr.addstr(res_y - 1, 1, " Completed: ", curses.A_UNDERLINE)
-            # Show last few results
+            safe_addstr(self.app.stdscr, res_y - 1, 1, " Completed: ", curses.A_UNDERLINE)
             visible_res = self.results[-max_res:]
             for i, res in enumerate(visible_res):
-                self.app.stdscr.addstr(res_y + i, 2, res[: width - 4])
+                safe_addstr(self.app.stdscr, res_y + i, 2, res[: max(1, width - 4)])
 
         # Footer
         if self.done:
@@ -332,8 +288,12 @@ class BatchProgressView:
         else:
             footer = " [Q/ESC] Cancel | [?] Help | [C] Copy "
 
-        self.app.stdscr.addstr(
-            height - 1, 0, footer.center(width)[: width - 1], curses.color_pair(3)
+        safe_addstr(
+            self.app.stdscr,
+            height - 1,
+            0,
+            footer.center(max(1, width - 1)),
+            curses.color_pair(3),
         )
         self.app.stdscr.refresh()
 
@@ -346,7 +306,7 @@ class BatchProgressView:
                     "<output>",
                     convert_audio=self.convert_audio,
                 )
-                ok = copy_to_clipboard(" ".join(last_cmd))
+                ok = copy_to_clipboard(shlex.join(str(p) for p in last_cmd))
                 self._copy_status = "Copied!" if ok else "Copy failed"
             return
 
