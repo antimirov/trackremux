@@ -4,6 +4,7 @@ from .constants import KEY_ESC, KEY_Q_LOWER, KEY_Q_UPPER, KEY_HELP, KEY_H_LOWER,
 from .help import HelpView
 from .ui_helpers import safe_addstr
 
+
 class QueueView:
     def __init__(self, app, back_view):
         self.app = app

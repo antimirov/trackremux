@@ -27,7 +27,7 @@ class MediaConverter:
     def get_channel_count(track) -> int:
         """Return channel count for a Track, resolving from layout name if needed."""
         if track.channels:
-            return track.channels
+            return int(track.channels)
         if track.channel_layout:
             c = MediaConverter.LAYOUT_CHANNELS.get(track.channel_layout.lower())
             if c:
@@ -67,8 +67,10 @@ class MediaConverter:
 
     @staticmethod
     def build_ffmpeg_command(
-        media_file: MediaFile, output_path: str, convert_audio: bool = False,
-        codec_overrides: dict = None
+        media_file: MediaFile,
+        output_path: str,
+        convert_audio: bool = False,
+        codec_overrides: Optional[dict] = None,
     ) -> list:
         """
         Builds the ffmpeg command to keep only enabled tracks and set languages.
@@ -228,8 +230,6 @@ class MediaConverter:
 
         return cmd
 
-
-
     @staticmethod
     def estimate_output_size(media_file: MediaFile, convert_audio: bool = False) -> int:
         """
@@ -259,7 +259,7 @@ class MediaConverter:
                 target_chain = MediaConverter.get_audio_fallback_chain(track)
                 target_bitrate_str = target_chain[0].get("bitrate", "640k")
                 target_bitrate = int(target_bitrate_str.replace("k", "000"))
-                
+
                 # If we don't know the original bitrate, we can't accurately subtract it.
                 orig_bitrate = track.bit_rate
                 if not orig_bitrate:
@@ -275,7 +275,7 @@ class MediaConverter:
                         orig_bitrate = 3500000
                     else:
                         orig_bitrate = 1536000
-                
+
                 size_diff -= int((orig_bitrate * media_file.duration) / 8)
                 size_diff += int((target_bitrate * media_file.duration) / 8)
 
@@ -435,4 +435,3 @@ class MediaConverter:
         except Exception:
             _cleanup_staging()
             raise
-

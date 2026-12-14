@@ -100,7 +100,7 @@ class Track:
             return f"Format: {self.codec_name.upper()}{hdr_info}, {self.width}x{self.height}"
         elif self.codec_type == "audio":
             lang = self.display_language
-            
+
             # Show DTS-HD MA label when applicable
             codec_label = self.codec_name.upper()
             if self.is_dts_hd_ma:
@@ -114,11 +114,11 @@ class Track:
                 ch_str = f"{self.channels}ch"
             else:
                 ch_str = "unknown"
-            
+
             title_str = ""
             if self.tags.get("title"):
                 title_str = f" \"{self.tags['title']}\""
-            
+
             return f"Language: {lang}, Format: {codec_label}, Channels: {ch_str}{title_str}"
 
         elif self.codec_type == "subtitle":

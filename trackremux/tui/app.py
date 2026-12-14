@@ -3,7 +3,7 @@ import os
 import sys
 import time
 import traceback
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 from trackremux.core.preview import MediaPreview
 
@@ -11,7 +11,7 @@ from ..core.config import AppConfig
 from ..core.donor import DonorCache
 from ..core.models import OutputMode
 from ..core.scanner import GlobalScanner
-from .constants import APP_TIMEOUT_MS, KEY_CTRL_C
+from .constants import APP_TIMEOUT_MS
 from .editor import TrackEditor
 from .explorer import FileExplorer
 
@@ -63,7 +63,7 @@ class TrackRemuxApp:
         from ..core.worker import QueueWorker
         self.queue_manager = QueueManager()
         self.queue_worker = QueueWorker(self.queue_manager)
-        
+
         self.pending_refreshes = set()
         self.queue_worker.on_task_completed = self._on_task_completed
 
@@ -87,7 +87,7 @@ class TrackRemuxApp:
             if failed_tasks:
                 self.stdscr.erase()
                 height, width = self.stdscr.getmaxyx()
-                
+
                 files_list = []
                 for t in failed_tasks[:5]:
                     fn = t.media_file_dict.get('filename') or os.path.basename(t.media_file_dict.get('path', ''))
@@ -108,30 +108,30 @@ class TrackRemuxApp:
                     "",
                     "  [Y] Yes, re-queue them   [N] No, leave them failed"
                 ]
-                
+
                 mw = max(56, max(len(ln) + 4 for ln in lines))
                 mw = min(mw, width - 4)
                 mh = len(lines) + 4
                 my = (height - mh) // 2
                 mx = (width - mw) // 2
-                
+
                 # Draw background box
                 for r in range(mh):
                     self.stdscr.addstr(my + r, mx, " " * mw, curses.color_pair(3))
-                    
+
                 # Title
                 title = "─" * (mw - 2)
                 title_text = " Failed Jobs Detected "
                 tp = (len(title) - len(title_text)) // 2
                 title = title[:tp] + title_text + title[tp + len(title_text) :]
                 self.stdscr.addstr(my, mx + 1, title[: mw - 2], curses.color_pair(3) | curses.A_BOLD)
-                
+
                 # Content
                 for i, ln in enumerate(lines):
                     self.stdscr.addstr(my + 2 + i, mx, ln[:mw], curses.color_pair(3))
-                    
+
                 self.stdscr.refresh()
-                
+
                 # Block for keypress
                 while True:
                     key = self.stdscr.getch()
@@ -152,7 +152,7 @@ class TrackRemuxApp:
                 self.current_view = FileExplorer(self, self.start_path)
 
             self.stdscr.timeout(APP_TIMEOUT_MS)  # Non-blocking getch
-            
+
             # Start worker immediately to pick up any pending or abandoned tasks
             if hasattr(self, "queue_worker") and not self.queue_worker.is_running():
                 self.queue_worker.start()
@@ -163,7 +163,7 @@ class TrackRemuxApp:
                         refs = list(self.pending_refreshes)
                         self.pending_refreshes.clear()
                         self.current_view.refresh_metadata(refs)
-                        
+
                 self.current_view.draw()
                 key = self.stdscr.getch()
 
@@ -181,7 +181,7 @@ class TrackRemuxApp:
 
             # Ensure audio stops when quitting
             MediaPreview.stop()
-            
+
             # Stop worker
             if hasattr(self, "queue_worker"):
                 try:
@@ -194,7 +194,7 @@ class TrackRemuxApp:
                 except Exception:
                     pass
                 self.queue_worker.stop()
-                
+
             # Stop scanner
             if (
                 self.current_view

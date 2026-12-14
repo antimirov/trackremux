@@ -8,8 +8,6 @@ DonorAligner — computes the sync offset between two files using FFmpeg ebur128
 """
 
 import os
-import re
-import re
 import subprocess
 from typing import Optional
 
@@ -36,7 +34,7 @@ class DonorCache:
 
     def get_donors(self, path: str, duration: float) -> list[tuple[str, float]]:
         """
-        Returns a list of (donor_path, duration_match_pct) for ANY file in the 
+        Returns a list of (donor_path, duration_match_pct) for ANY file in the
         entire library that is within ±1.5% of the given duration.
         The query file itself is excluded.
         """
@@ -46,15 +44,15 @@ class DonorCache:
                 continue
             if duration <= 0 or candidate_dur <= 0:
                 continue
-                
+
             # Duration Match
             ratio = candidate_dur / duration
-            
+
             # ±1.5% tolerance (e.g., ~1.3 minutes on a 90 minute movie)
             if 0.985 <= ratio <= 1.015:
                 match_pct = (1.0 - abs(1.0 - ratio)) * 100.0
                 result.append((candidate_path, round(match_pct, 1)))
-        
+
         # Sort best match first
         result.sort(key=lambda x: -x[1])
         return result
@@ -70,9 +68,9 @@ class DonorAligner:
     loudness envelopes and a sliding MAE search.
     """
 
-    SAMPLE_HZ = 10       # ebur128 outputs ~10 values/second (100ms windows)
-    PROBE_SECS = 120     # how many seconds to analyse
-    SEARCH_WINDOW = 15.0 # ± seconds to search
+    SAMPLE_HZ = 10  # ebur128 outputs ~10 values/second (100ms windows)
+    PROBE_SECS = 120  # how many seconds to analyse
+    SEARCH_WINDOW = 15.0  # ± seconds to search
 
     @staticmethod
     def _extract_envelope(file_path: str, stream_index: int) -> list[float]:
@@ -161,7 +159,14 @@ class DonorAligner:
         return offset_seconds, confidence
 
     @classmethod
-    def align_best_track(cls, file_a: str, stream_a: int, file_b: str, tracks_b: list, env_a: list[float] = None) -> tuple[float, float]:
+    def align_best_track(
+        cls,
+        file_a: str,
+        stream_a: int,
+        file_b: str,
+        tracks_b: list,
+        env_a: Optional[list[float]] = None,
+    ) -> tuple[float, float]:
         """
         Compute the offset between stream_a in file_a and ALL audio tracks in file_b,
         returning the (offset, confidence) of the best match.
@@ -169,13 +174,13 @@ class DonorAligner:
         """
         if env_a is None:
             env_a = cls._extract_envelope(file_a, stream_a)
-            
+
         if not env_a:
             return 0.0, 0.0
 
         best_offset = 0.0
         best_conf = -1.0
-        
+
         audio_b = [t for t in tracks_b if t.codec_type == "audio"]
         for t_b in audio_b:
             env_b = cls._extract_envelope(file_b, t_b.index)
@@ -185,9 +190,8 @@ class DonorAligner:
             if conf > best_conf:
                 best_conf = conf
                 best_offset = off
-                
+
         if best_conf < 0:
             return 0.0, 0.0
-            
-        return best_offset, best_conf
 
+        return best_offset, best_conf
