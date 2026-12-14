@@ -1,6 +1,7 @@
 import os
 import re
 import subprocess
+from typing import Callable, Optional
 
 from .models import MediaFile
 
@@ -276,9 +277,28 @@ class MediaConverter:
         return max(0, total_size + size_diff)
 
     @staticmethod
+    def build_fallback_chains(media_file: MediaFile, convert_audio: bool) -> dict[int, list[dict]]:
+        """Map enabled HD audio output indices to their ordered fallback codec chains."""
+        chains: dict[int, list[dict]] = {}
+        if not convert_audio:
+            return chains
+        a_out_idx = 0
+        for track in media_file.tracks:
+            if not track.enabled:
+                continue
+            if track.codec_type == "audio":
+                if track.codec_name.lower() in MediaConverter.HD_CODECS:
+                    chains[a_out_idx] = MediaConverter.get_audio_fallback_chain(track)
+                a_out_idx += 1
+        return chains
+
+    @staticmethod
     def convert(
-        media_file: MediaFile, output_path: str, convert_audio: bool = False,
-        codec_overrides: dict = None, progress_callback=None
+        media_file: MediaFile,
+        output_path: str,
+        convert_audio: bool = False,
+        codec_overrides: Optional[dict] = None,
+        progress_callback=None,
     ):
         """
         Executes the conversion. Returns the process object so it can be managed.
@@ -304,4 +324,110 @@ class MediaConverter:
             bufsize=1,  # Line buffered
         )
         return process
+
+    @staticmethod
+    def run_with_fallback(
+        media_file: MediaFile,
+        staging_path: str,
+        convert_audio: bool = False,
+        is_cancelled: Optional[Callable[[], bool]] = None,
+        on_attempt_start: Optional[Callable[[Optional[dict], list, str], None]] = None,
+        on_process_started: Optional[Callable[[subprocess.Popen], None]] = None,
+        on_line: Optional[Callable[[str], None]] = None,
+        on_attempt_failed: Optional[Callable[[str, int, Optional[str]], None]] = None,
+        on_attempt_succeeded: Optional[Callable[[str], None]] = None,
+    ) -> tuple[bool, int, list, bool]:
+        """
+        Run conversion with automatic HD audio codec fallback and staging cleanup.
+
+        Returns (success, returncode, last_cmd, cancelled).
+        """
+        chains = MediaConverter.build_fallback_chains(media_file, convert_audio)
+        chain_pos = {idx: 0 for idx in chains}
+        last_cmd: list = []
+
+        def _cleanup_staging() -> None:
+            if os.path.exists(staging_path):
+                try:
+                    os.remove(staging_path)
+                except OSError:
+                    pass
+
+        try:
+            while True:
+                codec_overrides = (
+                    {idx: chains[idx][chain_pos[idx]] for idx in chain_pos} if chain_pos else None
+                )
+                if codec_overrides:
+                    labels = [v["label"] for v in codec_overrides.values()]
+                    label = " + ".join(dict.fromkeys(labels))
+                else:
+                    label = "copy"
+
+                last_cmd = MediaConverter.build_ffmpeg_command(
+                    media_file,
+                    staging_path,
+                    convert_audio=convert_audio,
+                    codec_overrides=codec_overrides,
+                )
+
+                if on_attempt_start:
+                    on_attempt_start(codec_overrides, last_cmd, label)
+
+                process = MediaConverter.convert(
+                    media_file,
+                    staging_path,
+                    convert_audio=convert_audio,
+                    codec_overrides=codec_overrides,
+                )
+                if on_process_started:
+                    on_process_started(process)
+
+                if process.stdout is not None:
+                    for line in process.stdout:
+                        if is_cancelled and is_cancelled():
+                            break
+                        if on_line:
+                            on_line(line)
+
+                if is_cancelled and is_cancelled():
+                    if process.poll() is None:
+                        try:
+                            process.terminate()
+                        except Exception:
+                            pass
+                    try:
+                        process.wait(timeout=2.0)
+                    except Exception:
+                        pass
+                    _cleanup_staging()
+                    return False, -1, last_cmd, True
+
+                process.wait()
+                returncode = process.returncode
+
+                if returncode == 0:
+                    if on_attempt_succeeded:
+                        on_attempt_succeeded(label)
+                    return True, 0, last_cmd, False
+
+                advanced = False
+                next_labels: list[str] = []
+                for idx in list(chain_pos.keys()):
+                    chain = chains[idx]
+                    if chain_pos[idx] + 1 < len(chain):
+                        chain_pos[idx] += 1
+                        advanced = True
+                        next_labels.append(chain[chain_pos[idx]]["label"])
+
+                next_label = " + ".join(dict.fromkeys(next_labels)) if next_labels else None
+                if on_attempt_failed:
+                    on_attempt_failed(label, returncode, next_label)
+
+                _cleanup_staging()
+                if not advanced:
+                    return False, returncode, last_cmd, False
+        except Exception:
+            _cleanup_staging()
+            raise
 

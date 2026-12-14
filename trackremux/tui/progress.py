@@ -3,6 +3,7 @@ import os
 import shutil
 import threading
 import time
+from uuid import uuid4
 
 from ..core.converter import MediaConverter
 from ..core.history import copy_to_clipboard, save_command
@@ -106,13 +107,23 @@ def atomic_finalize(staging_path: str, final_path: str, output_mode: OutputMode)
 
     trash_path = None
     if output_mode == OutputMode.OVERWRITE and os.path.exists(final_path):
-        # Move original to trash temporarily (same volume → instant rename)
+        # Move original to trash temporarily with unique name (same volume → instant rename)
         trash_dir = os.path.join(os.path.dirname(final_path), TRASH_DIR)
         os.makedirs(trash_dir, exist_ok=True)
-        trash_path = os.path.join(trash_dir, os.path.basename(final_path))
+        unique_suffix = f".{os.getpid()}.{uuid4().hex[:8]}.bak"
+        trash_path = os.path.join(trash_dir, os.path.basename(final_path) + unique_suffix)
         robust_move(final_path, trash_path)
 
-    robust_move(staging_path, final_path)
+    try:
+        robust_move(staging_path, final_path)
+    except Exception:
+        # Roll back original from trash if final move fails so user never loses source file
+        if trash_path and os.path.exists(trash_path) and not os.path.exists(final_path):
+            try:
+                robust_move(trash_path, final_path)
+            except Exception:
+                pass
+        raise
 
     # Auto-delete trash — the swap succeeded so the original is no longer needed
     if trash_path and os.path.exists(trash_path):
@@ -223,88 +234,54 @@ class ProgressView:
 
     def _run_conversion(self):
         try:
-            # Build per-track fallback state: a_idx -> current chain position
-            chain_pos = {idx: 0 for idx in self._dts_fallback_chains}
-
-            while True:  # retry loop for codec fallbacks
-                # Build codec_overrides from current chain positions
-                codec_overrides = {
-                    idx: self._dts_fallback_chains[idx][chain_pos[idx]]
-                    for idx in chain_pos
-                } if chain_pos else None
-
-                # Update UI label for the current attempt
+            def _on_attempt_start(codec_overrides, cmd, label):
+                self.ffmpeg_cmd = cmd
                 if codec_overrides:
-                    labels = [v["label"] for v in codec_overrides.values()]
-                    self.current_codec_label = " + ".join(dict.fromkeys(labels))
+                    self.current_codec_label = label
                     self.status = f"Encoding: {self.current_codec_label}..."
-
-                self.ffmpeg_cmd = MediaConverter.build_ffmpeg_command(
-                    self.media_file, self.staging_path,
-                    convert_audio=self.convert_audio,
-                    codec_overrides=codec_overrides
-                )
-
-                # Reset per-attempt state
                 self.percent = 0
                 self._current_seconds = 0.0
                 self.frame_status = ""
                 self.actual_size_mb = 0.0
 
-                self.process = MediaConverter.convert(
-                    self.media_file, self.staging_path,
-                    convert_audio=self.convert_audio,
-                    codec_overrides=codec_overrides
-                )
+            def _on_process_started(proc):
+                self.process = proc
 
-                # Read output in real-time
-                for line in self.process.stdout:
-                    if self.cancelled:
-                        break
-                    self._update_status(line)
+            def _on_attempt_succeeded(label):
+                attempt_label = self.current_codec_label or label
+                self.codec_attempts.append(f"{attempt_label} ✔")
 
-                if self.cancelled:
-                    break
-
-                self.process.wait()
-                returncode = self.process.returncode
-
-                if returncode == 0:
-                    # Success!
-                    attempt_label = self.current_codec_label or "copy"
-                    self.codec_attempts.append(f"{attempt_label} ✔")
-                    break
+            def _on_attempt_failed(label, code, next_label):
+                failed_label = self.current_codec_label or label
+                self.codec_attempts.append(f"{failed_label} ✘ (code {code})")
+                if next_label:
+                    with self.logs_lock:
+                        self.logs.append(
+                            f">>> {failed_label} failed (code {code}). Retrying with {next_label}..."
+                        )
                 else:
-                    # Failure. Try to advance any chain that has remaining fallbacks.
-                    failed_label = self.current_codec_label or "?"
-                    self.codec_attempts.append(f"{failed_label} ✘ (code {returncode})")
-                    # Find a chain that can advance
-                    advanced = False
-                    for idx in list(chain_pos.keys()):
-                        chain = self._dts_fallback_chains[idx]
-                        if chain_pos[idx] + 1 < len(chain):
-                            chain_pos[idx] += 1
-                            advanced = True
-                            next_label = chain[chain_pos[idx]]["label"]
-                            with self.logs_lock:
-                                self.logs.append(
-                                    f">>> {failed_label} failed (code {returncode}). Retrying with {next_label}..."
-                                )
-                    if not advanced:
-                        # No more fallbacks, bail
-                        self.codec_attempts.append("All fallbacks exhausted.")
-                        break
+                    self.codec_attempts.append("All fallbacks exhausted.")
 
-                    # Clean up partial staging file before retry
-                    if os.path.exists(self.staging_path):
-                        try:
-                            os.remove(self.staging_path)
-                        except Exception:
-                            pass
+            success, _returncode, last_cmd, cancelled = MediaConverter.run_with_fallback(
+                self.media_file,
+                self.staging_path,
+                convert_audio=self.convert_audio,
+                is_cancelled=lambda: self.cancelled,
+                on_attempt_start=_on_attempt_start,
+                on_process_started=_on_process_started,
+                on_line=self._update_status,
+                on_attempt_failed=_on_attempt_failed,
+                on_attempt_succeeded=_on_attempt_succeeded,
+            )
 
-            # After retry loop
+            self.ffmpeg_cmd = last_cmd or self.ffmpeg_cmd
             self.end_time = time.time()
-            self.success = self.process.returncode == 0
+
+            if cancelled:
+                self.success = False
+                return
+
+            self.success = success
             self.percent = 100
 
             if self.success:
@@ -316,15 +293,11 @@ class ProgressView:
                         self.status = f"Done! {format_size(final_size_mb)} — {codec_summary}"
                         save_command(self.ffmpeg_cmd, self.media_file.path, self.output_path)
                     except Exception as e:
+                        self.success = False
                         self.status = f"Error finalizing file: {e}"
                 else:
                     self.status = "Success! (File moved/renamed)"
             else:
-                if os.path.exists(self.staging_path):
-                    try:
-                        os.remove(self.staging_path)
-                    except Exception:
-                        pass
                 codec_summary = " → ".join(self.codec_attempts)
                 self.status = f"Failed. {codec_summary}"
 

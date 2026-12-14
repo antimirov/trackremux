@@ -125,17 +125,8 @@ class BatchProgressView:
                 # Calculate total frames for progress bar
                 self.total_frames = 0
                 for track in f.tracks:
-                    if track.codec_type == "video":
-                        try:
-                            if "/" in track.avg_frame_rate:
-                                num, den = track.avg_frame_rate.split("/")
-                                fps = float(num) / float(den)
-                            else:
-                                fps = float(track.avg_frame_rate)
-                            self.total_frames = int(fps * f.duration)
-                            break
-                        except Exception:
-                            pass
+                    if track.codec_type == "video" and getattr(track, "nb_frames", None):
+                        self.total_frames = max(self.total_frames, track.nb_frames or 0)
 
                 fname = os.path.basename(f.filename)
                 self.status = f"Processing {i+1}/{len(self.files_to_process)}: {fname}"
@@ -148,33 +139,28 @@ class BatchProgressView:
                 # Apply config
                 self._apply_template(f)
 
-                # Estimate size?
-                # self.estimated_size_mb = ...
-
-                # Run conversion
+                # Run conversion with HD audio fallback & staging cleanup
                 try:
-                    cmd = MediaConverter.build_ffmpeg_command(f, staging_output, self.convert_audio)
-                    # Save to history
-                    save_command(cmd, f.path, output_path)
-                    self.process = MediaConverter.convert(f, staging_output, self.convert_audio)
+                    def _on_process_started(proc):
+                        self.process = proc
 
+                    success, returncode, last_cmd, cancelled = MediaConverter.run_with_fallback(
+                        f,
+                        staging_output,
+                        convert_audio=self.convert_audio,
+                        is_cancelled=lambda: self.cancelled,
+                        on_process_started=_on_process_started,
+                        on_line=lambda ln, cf=f: self._update_status(ln, cf),
+                    )
 
-                    # Read loop similar to ProgressView
-                    for line in self.process.stdout:
-                        if self.cancelled:
-                            break
-                        self._update_status(line, f)
-
-                    if self.cancelled:
+                    if cancelled:
                         break
 
-                    self.process.wait()
-
-                    if self.process.returncode == 0:
-                        # Success move
+                    if success:
                         if os.path.exists(staging_output):
                             try:
                                 atomic_finalize(staging_output, output_path, self.output_mode)
+                                save_command(last_cmd, f.path, output_path)
                                 self.results.append(f"SUCCESS: {fname}")
                                 self.processed_filenames.append(fname)
                             except Exception as e:
@@ -184,7 +170,7 @@ class BatchProgressView:
                             self.results.append(f"ERROR: No output for {fname}")
                             self.failed_files.append(f)
                     else:
-                        self.results.append(f"FAILED: {fname} (code {self.process.returncode})")
+                        self.results.append(f"FAILED: {fname} (code {returncode})")
                         self.failed_files.append(f)
 
                 except Exception as e:
@@ -317,15 +303,9 @@ class BatchProgressView:
         # ETA and Speed
         elapsed = time.time() - self.start_time
         if self.percent > 0 and not self.done:
-            # We use local % for the current file to estimate remaining batch time?
-            # Or just for this file. Let's do it for the whole batch for better UX.
-            # batch_percent = (self.current_idx + self.percent/100.0) / len(self.files_to_process)
             batch_percent = (self.current_idx + self.percent / 100.0) / len(self.files_to_process)
             total_est = elapsed / batch_percent
             remaining = total_est - elapsed
-            speed = batch_percent * 100.0 / elapsed  # batch % per second
-            eta_str = f" Batch ETA: {format_duration(remaining)} | Speed: {speed:.2f} files/min "
-            # Actually files/min is more intuitive for batch
             files_per_min = (self.current_idx + self.percent / 100.0) / (elapsed / 60.0)
             eta_str = f" Batch ETA: {format_duration(remaining)} | Speed: {files_per_min:.1f} files/min "
 

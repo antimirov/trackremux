@@ -123,17 +123,20 @@ class TrackEditor:
         elif os.path.exists(batch_remote):
             self.output_name = batch_remote
 
-        # These are slow on remote mounts, run them in a background thread
-        self._init_done = False
-        threading.Thread(target=self._background_init, daemon=True).start()
+        # Protect media_file.tracks between _background_init thread and main UI thread
+        self._tracks_lock = threading.RLock()
+        self._user_modified = False
 
         # Check profile match for [A] hint (computed once on open)
         self._profile_candidates = self.app.config.matches(self.media_file)
         self._profile_applied = False  # True once [A] was used this file
 
-        # Store initial state for change detection
-        # We store tuples of (index, enabled) to detect both enabling changes AND reordering
-        self.initial_state = [(t.index, t.enabled) for t in self.media_file.tracks]
+        # Store initial state for change detection before starting background thread
+        self.initial_state = self._snapshot_track_state()
+
+        # These are slow on remote mounts, run them in a background thread
+        self._init_done = False
+        threading.Thread(target=self._background_init, daemon=True).start()
 
         # Show initial conditioning status if active
         if self.app.settings.convert_audio:
@@ -212,10 +215,13 @@ class TrackEditor:
     def _background_init(self):
         """Runs slow init tasks (external track scan + existing output recognition) in background."""
         self._scan_external_tracks()
-        self._recognize_existing_output()
-        
-        # Sync the baseline state so auto-restored donor tracks don't trigger the "Unsaved Changes" prompt on exit
-        self.commit_changes()
+        if not self._user_modified:
+            self._recognize_existing_output()
+
+        # Sync the baseline state only if the user hasn't edited tracks yet
+        with self._tracks_lock:
+            if not self._user_modified:
+                self.commit_changes()
         self._init_done = True
 
     def _scan_external_tracks(self):
@@ -313,7 +319,10 @@ class TrackEditor:
                                 if guessed_lang:
                                     t.language = guessed_lang
 
-                                self.media_file.tracks.append(t)
+                                with self._tracks_lock:
+                                    self.media_file.tracks.append(t)
+                                    if self._user_modified:
+                                        self.initial_state.append(self._track_state_tuple(t))
                     except:
                         pass
         except:
@@ -371,12 +380,13 @@ class TrackEditor:
                             new_donor.enabled = True
                             
                             # Insert it cleanly after the last track of the same type rather than at the bottom
-                            insert_idx = len(self.media_file.tracks)
-                            for i, track in enumerate(reversed(self.media_file.tracks)):
-                                if track.codec_type == new_donor.codec_type:
-                                    insert_idx = len(self.media_file.tracks) - i
-                                    break
-                            self.media_file.tracks.insert(insert_idx, new_donor)
+                            with self._tracks_lock:
+                                insert_idx = len(self.media_file.tracks)
+                                for i, track in enumerate(reversed(self.media_file.tracks)):
+                                    if track.codec_type == new_donor.codec_type:
+                                        insert_idx = len(self.media_file.tracks) - i
+                                        break
+                                self.media_file.tracks.insert(insert_idx, new_donor)
 
                         continue  # Move to next output track
                     except ValueError:
@@ -425,13 +435,41 @@ class TrackEditor:
         except Exception as e:
             self.status_message = f" Error probing existing output: {e} "
 
+    @staticmethod
+    def _track_state_tuple(track):
+        return (
+            id(track),
+            track.enabled,
+            track.language,
+            track.offset_seconds,
+            track.source_path,
+            track.trackremux_id,
+        )
+
+    def _snapshot_track_state(self):
+        with self._tracks_lock:
+            return [self._track_state_tuple(t) for t in self.media_file.tracks]
+
+    def _restore_initial_state(self):
+        with self._tracks_lock:
+            track_map = {id(t): t for t in self.media_file.tracks}
+            restored_tracks = []
+            for tid, enabled, language, offset_seconds, _src, _tr_id in self.initial_state:
+                t = track_map.get(tid)
+                if t is not None:
+                    t.enabled = enabled
+                    t.language = language
+                    t.offset_seconds = offset_seconds
+                    restored_tracks.append(t)
+            self.media_file.tracks = restored_tracks
+
     def _has_changes(self):
-        current = [(t.index, t.enabled) for t in self.media_file.tracks]
-        return current != self.initial_state
+        return self._snapshot_track_state() != self.initial_state
 
     def commit_changes(self):
         """Syncs the initial state with the current state and clears confirmation flags."""
-        self.initial_state = [(t.index, t.enabled) for t in self.media_file.tracks]
+        self.initial_state = self._snapshot_track_state()
+        self._user_modified = False
         self.confirming_exit = False
 
     def _active_owned_tasks(self):
@@ -533,7 +571,8 @@ class TrackEditor:
 
         # Tracks List
         list_height = height - TRACK_EDITOR_INFO_HEIGHT
-        tracks = self.media_file.tracks
+        with self._tracks_lock:
+            tracks = list(self.media_file.tracks)
 
         if self.selected_idx >= len(tracks):
             self.selected_idx = max(0, len(tracks) - 1)
@@ -790,17 +829,7 @@ class TrackEditor:
             elif key in (ord("n"), ord("N")):
                 # Restore initial state and go back
                 MediaPreview.stop()
-                # Reconstruct track list based on initial state
-                restored_tracks = []
-                # Map current tracks by index for easy lookup
-                track_map = {t.index: t for t in self.media_file.tracks}
-
-                for idx, enabled in self.initial_state:
-                    t = track_map[idx]
-                    t.enabled = enabled
-                    restored_tracks.append(t)
-
-                self.media_file.tracks = restored_tracks
+                self._restore_initial_state()
                 self.confirming_exit = False
                 self._exit_or_confirm_quit()
             elif key in (ord("c"), ord("C"), KEY_ESC):
@@ -831,15 +860,7 @@ class TrackEditor:
                         elif 35 <= rel_x <= 45:  # [N] Discard
                             self.status_message = " Discarding changes... "
                             MediaPreview.stop()
-                            # Restore logic duplicated from key handler
-                            restored_tracks = []
-                            track_map = {t.index: t for t in self.media_file.tracks}
-                            for idx, enabled in self.initial_state:
-                                t = track_map[idx]
-                                t.enabled = enabled
-                                restored_tracks.append(t)
-                            self.media_file.tracks = restored_tracks
-
+                            self._restore_initial_state()
                             self.confirming_exit = False
                             self._exit_or_confirm_quit()
                 except Exception:
@@ -869,11 +890,13 @@ class TrackEditor:
                         # Line format: "> [X] Stream..." (2 chars prefix + 3 chars check)
                         # columns are 2, 3, 4 (0-indexed)
                         if 2 <= mx <= 4:
-                            track = self.media_file.tracks[target_idx]
-                            if track.codec_type != "video":
-                                track.enabled = not track.enabled
-                            else:
-                                self.status_message = " Video tracks cannot be disabled. "
+                            with self._tracks_lock:
+                                track = self.media_file.tracks[target_idx]
+                                if track.codec_type != "video":
+                                    track.enabled = not track.enabled
+                                    self._user_modified = True
+                                else:
+                                    self.status_message = " Video tracks cannot be disabled. "
                         else:
                             self.selected_idx = target_idx
 
@@ -956,23 +979,31 @@ class TrackEditor:
         elif key == curses.KEY_PPAGE:  # Page Up
             self.selected_idx = max(0, self.selected_idx - (height - TRACK_EDITOR_INFO_HEIGHT))
         elif key == curses.KEY_NPAGE:  # Page Down
-            self.selected_idx = min(
-                len(self.media_file.tracks) - 1,
-                self.selected_idx + (height - TRACK_EDITOR_INFO_HEIGHT),
-            )
+            if self.media_file.tracks:
+                self.selected_idx = min(
+                    len(self.media_file.tracks) - 1,
+                    self.selected_idx + (height - TRACK_EDITOR_INFO_HEIGHT),
+                )
         elif key in (KEY_HELP, KEY_H_LOWER, KEY_H_UPPER):
             self.app.switch_view(HelpView(self.app, "TrackEditor", back_view=self))
         elif key == curses.KEY_HOME:
             self.selected_idx = 0
         elif key == curses.KEY_END:
-            self.selected_idx = len(self.media_file.tracks) - 1
+            if self.media_file.tracks:
+                self.selected_idx = len(self.media_file.tracks) - 1
         elif key == KEY_SPACE:  # Space
-            track = self.media_file.tracks[self.selected_idx]
-            if track.codec_type != "video":
-                track.enabled = not track.enabled
-            else:
-                self.status_message = " Video tracks cannot be disabled. "
+            with self._tracks_lock:
+                if not self.media_file.tracks or self.selected_idx >= len(self.media_file.tracks):
+                    return
+                track = self.media_file.tracks[self.selected_idx]
+                if track.codec_type != "video":
+                    track.enabled = not track.enabled
+                    self._user_modified = True
+                else:
+                    self.status_message = " Video tracks cannot be disabled. "
         elif key == KEY_ENTER:  # Enter
+            if not self.media_file.tracks:
+                return
             self.current_preview_time = 0.0  # Reset seek on new track play
             self._play_current_track()
         elif key == curses.KEY_LEFT:
@@ -1007,21 +1038,25 @@ class TrackEditor:
             MediaPreview.stop()
             self._edit_language()
         elif key == curses.KEY_SR:  # Shift+Up - Move Up
-            if self.selected_idx > 0:
-                tracks = self.media_file.tracks
-                tracks[self.selected_idx], tracks[self.selected_idx - 1] = (
-                    tracks[self.selected_idx - 1],
-                    tracks[self.selected_idx],
-                )
-                self.selected_idx -= 1
+            with self._tracks_lock:
+                if self.selected_idx > 0 and self.selected_idx < len(self.media_file.tracks):
+                    tracks = self.media_file.tracks
+                    tracks[self.selected_idx], tracks[self.selected_idx - 1] = (
+                        tracks[self.selected_idx - 1],
+                        tracks[self.selected_idx],
+                    )
+                    self.selected_idx -= 1
+                    self._user_modified = True
         elif key == curses.KEY_SF:  # Shift+Down - Move Down
-            tracks = self.media_file.tracks
-            if self.selected_idx < len(tracks) - 1:
-                tracks[self.selected_idx], tracks[self.selected_idx + 1] = (
-                    tracks[self.selected_idx + 1],
-                    tracks[self.selected_idx],
-                )
-                self.selected_idx += 1
+            with self._tracks_lock:
+                tracks = self.media_file.tracks
+                if 0 <= self.selected_idx < len(tracks) - 1:
+                    tracks[self.selected_idx], tracks[self.selected_idx + 1] = (
+                        tracks[self.selected_idx + 1],
+                        tracks[self.selected_idx],
+                    )
+                    self.selected_idx += 1
+                    self._user_modified = True
         # [A] Apply profile hint
         elif key in (ord("a"), ord("A")):
             if (
@@ -1029,7 +1064,9 @@ class TrackEditor:
                 and not self._profile_applied
                 and not self.app.settings.profile_hint_dismissed
             ):
-                self.app.config.apply_to(self.media_file)
+                with self._tracks_lock:
+                    self.app.config.apply_to(self.media_file)
+                    self._user_modified = True
                 self._profile_applied = True
                 self._profile_candidates = []
                 self.status_message = " Profile applied. "
@@ -1043,7 +1080,11 @@ class TrackEditor:
         # [D] Donor picker
         elif key in (ord("d"), ord("D")):
             MediaPreview.stop()
-            track = self.media_file.tracks[self.selected_idx]
+            with self._tracks_lock:
+                if not self.media_file.tracks or self.selected_idx >= len(self.media_file.tracks):
+                    self.status_message = " No tracks available. "
+                    return
+                track = self.media_file.tracks[self.selected_idx]
             if track.codec_type != "audio":
                 self.status_message = " Select an audio track to use Donor import. "
             else:
@@ -1495,7 +1536,11 @@ class TrackEditor:
 
     def _edit_language(self):
         """Opens a simple prompt to edit the language of the selected track."""
-        track = self.media_file.tracks[self.selected_idx]
+        with self._tracks_lock:
+            if not self.media_file.tracks or self.selected_idx >= len(self.media_file.tracks):
+                self.status_message = " No tracks available. "
+                return
+            track = self.media_file.tracks[self.selected_idx]
         if track.codec_type == "video":
             self.status_message = " Cannot edit language for video tracks. "
             return
@@ -1526,6 +1571,7 @@ class TrackEditor:
 
         if user_input and len(user_input.strip()) == 3:
             track.language = user_input.strip().lower()
+            self._user_modified = True
             self.status_message = f" Language set to '{track.language}' for track #{track.index} "
         else:
             self.status_message = " Invalid language code or cancelled. "
@@ -1564,8 +1610,10 @@ class TrackEditor:
             self.status_message = f" Error reading file: {e} "
 
     def _play_current_track(self):
-        height, width = self.app.stdscr.getmaxyx()
-        track = self.media_file.tracks[self.selected_idx]
+        with self._tracks_lock:
+            if not self.media_file.tracks or self.selected_idx >= len(self.media_file.tracks):
+                return
+            track = self.media_file.tracks[self.selected_idx]
 
         # New: Subtitle Preview
         if track.codec_type == "subtitle":
@@ -1902,7 +1950,9 @@ class TrackEditor:
                 # but keep the original src_track.index intact for accurate FFmpeg mapping
                 existing_max = max((t.trackremux_id if t.trackremux_id is not None else t.index for t in self.media_file.tracks), default=-1)
                 src_track.trackremux_id = existing_max + 1 + imported
-                self.media_file.tracks.append(src_track)
+                with self._tracks_lock:
+                    self.media_file.tracks.append(src_track)
+                    self._user_modified = True
                 imported += 1
 
             sign = "+" if self._donor_offset >= 0 else ""
