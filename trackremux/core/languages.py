@@ -1,5 +1,6 @@
 # ISO 639-2/B (Bibliographic) code definitions
 # Format: "3_letter_code": ["alias1", "alias2", ...]
+import re
 
 LANGUAGES = {
     # European
@@ -21,7 +22,7 @@ LANGUAGES = {
     "pol": ["pl", "polish", "pol"],
     "por": ["pt", "portuguese", "por"],
     "rum": ["ro", "romanian", "ron", "rum"],
-    "rus": ["ru", "russian", "rus"],
+    "rus": ["ru", "russian", "rus", "русский"],
     "slv": ["sl", "slovenian", "slv"],
     "spa": ["es", "spanish", "spa"],
     "srp": ["sr", "serbian", "scc", "srp"],
@@ -69,5 +70,20 @@ def guess_language_from_filename(filename: str) -> str | None:
     for part in parts:
         if part in LANGUAGE_MAP:
             return LANGUAGE_MAP[part]
+
+    return None
+
+
+def infer_language_from_title(title: str) -> str | None:
+    """Infer an ISO 639-2/B language code from a track title using LANGUAGE_MAP."""
+    for token in re.findall(r"[\(\[]\s*([^\)\]\s]+)\s*[\)\]]", title):
+        code = LANGUAGE_MAP.get(token.lower())
+        if code and code != "und":
+            return code
+
+    for token in re.findall(r"[^\W\d_]{3,}", title):
+        code = LANGUAGE_MAP.get(token.lower())
+        if code and code != "und":
+            return code
 
     return None

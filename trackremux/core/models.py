@@ -2,6 +2,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import List, Optional
 
+from .languages import infer_language_from_title
+
 
 class OutputMode(Enum):
     LOCAL = "local"  # Save to CWD as converted_*.mkv (legacy)
@@ -82,13 +84,7 @@ class Track:
         """Returns the language code, with smart inference from title if needed."""
         lang = self.language or "und"
         if lang == "und" and self.tags.get("title"):
-            title_lower = self.tags["title"].lower()
-            if "русский" in title_lower or "rus" in title_lower:
-                return "rus"
-            elif "japanese" in title_lower or "jpn" in title_lower:
-                return "jpn"
-            elif "english" in title_lower or "eng" in title_lower:
-                return "eng"
+            return infer_language_from_title(self.tags["title"]) or "und"
         return lang
 
     @property

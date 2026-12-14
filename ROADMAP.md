@@ -101,12 +101,17 @@ See **[memory/subtitle_sync.md](memory/subtitle_sync.md)** for implementation de
 
 **Solution:** A background scan mode (`[H]`ealth) that runs `ffmpeg -v error -i file -f null -` across selected files and reports detected bitstream errors.
 
+### 14. Headless CLI Scan & Metadata Dump
+**Feature:** Add a non-interactive CLI scan mode (e.g. `trackremux --scan <path> [--format text|json] [--recursive] [--filter hd]`) that uses the persistent probe cache and dumps library/track metadata to `stdout`.
+**Use Case:** Enables fast inspection from scripts, pipelines, and AI agents—emitting either a human-readable TUI-style text table or structured JSON (tracks, codecs, inferred languages, durations, audio sizes, and converted status) without launching `curses`.
+
 ---
 
 ## 🧊 Backlog / Ideas
 
 - **Dry Run / Export Mode**: Export a `.sh` batch script of all `ffmpeg` commands instead of running them. Run on NAS via SSH to eliminate SMB bottlenecks (see item 7 in Phase 3).
 - **Headless Automation**: `--headless --config profile.toml` daemon for watch-folder automation (see Phase 3 item 8).
+- **Headless CLI Scan & Metadata Dump**: Non-interactive `--scan <path> --format text|json` stdout output for scripts and AI agents (see Phase 3 item 14).
 - **Undo/Restore Original**: `--restore` flag or TUI option to swap `converted_` back to original.
 - **Multi-Language Streams**: Support for `mul` / dual-audio tracks (complex channel mapping).
 - **Color Theme Support**: User-defined color pairs via config or `--theme dark/light/solarized`.

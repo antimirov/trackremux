@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.14.2] - 2026-12-14
+
+### Fixed
+- **Table-Driven Title Language Inference**: Replaced the 3-language (`rus`/`jpn`/`eng`) special-case check in `Track.display_language` with `infer_language_from_title()` backed by `LANGUAGES`/`LANGUAGE_MAP` in `languages.py`. Track titles written for containers without ISO-639 stream language persistence (such as `(NLD)` in `.avi` files) and native aliases like `"русский"` resolve uniformly across all supported languages.
+
 ## [0.14.1] - 2026-12-14
 
 ### Fixed
