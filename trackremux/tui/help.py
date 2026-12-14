@@ -5,7 +5,7 @@ from .constants import KEY_ESC, KEY_Q_LOWER, KEY_Q_UPPER, KEY_HELP, KEY_H_LOWER,
 try:
     VERSION = version("trackremux")
 except PackageNotFoundError:
-    VERSION = "0.14.0"
+    VERSION = "0.14.1"
 
 # Help content for various screens
 HELP_CONTENT = {

@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.14.1] - 2026-12-14
+
+### Fixed
+- **Queue Concurrency, HD Audio Fallback & Atomic Swaps** (`#2`, `#3`, `#4`, `#5`, `#6`): Added `fcntl.flock` inter-process locking and unique atomic temp writes to `QueueManager`; unified `QueueWorker`, `ProgressView`, and `BatchProgressView` onto `MediaConverter.run_with_fallback()` (`EAC3 → AC3` fallback, history logging, staging cleanup, and `Track.nb_frames` progress); added `OVERWRITE` rollback recovery in `atomic_finalize()`, private `0700` temp dirs in `MediaPreview`, and empty-track / identity-safe discard guards in `TrackEditor`.
+- **Terminal Bounds, Quoting, Batch Accuracy & TOML Config** (`#7`, `#8`, `#9`, `#10`, `#11`, `#12`): Added `safe_addstr()` and `clamp_modal()` across TUI views; switched command history/clipboard to `shlex.join()` and normalized FFmpeg input paths; aligned footer mouse hitboxes; made audio snippet extraction non-blocking and `QueueView` reloads mtime-gated; enforced `>= 2` files in `BatchDetector.detect_groups()` with stats-safe template application; migrated `AppConfig` to `tomllib` with language alias normalization.
+- **UX Polish, Code Hygiene & CI Coverage** (`#13`, `#14`, `#15`): Rendered `[C]` copy feedback, scoped `convert_audio` per editor view, added `/` incremental search in `FileExplorer`, resolved all `mypy` and `flake8` issues, added 1 MB `history.log` rotation, and enabled `flake8`, `mypy`, and `unittest` checks in GitHub Actions CI.
+
 ## [0.14.0] - 2026-12-14
 
 ### Added
