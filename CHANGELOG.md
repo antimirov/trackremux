@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.14.0] - 2026-12-14
+
+### Added
+- **Persistent Global Probe Cache**: Added a multi-instance-safe SQLite (WAL mode) probe cache at `$XDG_CACHE_HOME/trackremux/probe_cache.db` (default `~/.cache/trackremux/probe_cache.db`).
+- **Mount-Agnostic Identity & Mini-Hash Verification**: Keyed cached entries by `(filename, size_bytes, mtime_ns)` and dynamically rebound paths to the active mount point, surviving mount-point shifts (e.g., `/Volumes/Media` vs `/Volumes/Media2`) across sessions. Computes a fast 128 KB (`64 KB head + 64 KB tail`) BLAKE2b mini-hash with `F_RDAHEAD=0` once per probe for mtime-drift fallback and single-file verification on open.
+- **Directory Load & Converted Badge Optimizations**: Consolidated file stat collection into the `os.scandir` pass, bulk-checked `converted_*` counterparts via directory listings, cached badge probes, and deduplicated queued scan items.
+
 ## [0.13.4] - 2026-11-26
 
 ### Added

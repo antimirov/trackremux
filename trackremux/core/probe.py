@@ -1,7 +1,9 @@
 import json
 import os
 import subprocess
+from typing import Optional
 
+from .cache import ProbeCache, get_probe_cache
 from .models import MediaFile, Track
 
 
@@ -127,6 +129,49 @@ class MediaProbe:
             media_file.tracks.append(track)
 
         return media_file
+
+    @staticmethod
+    def probe_cached(
+        file_path: str,
+        force: bool = False,
+        verify_hash: bool = False,
+        cache: Optional[ProbeCache] = None,
+    ) -> MediaFile:
+        """
+        Probe a media file with persistent SQLite caching.
+        If force=True, bypasses the cache and updates it with fresh ffprobe data.
+        """
+        if not os.path.exists(file_path):
+            raise FileNotFoundError(f"File not found: {file_path}")
+
+        probe_cache = cache or get_probe_cache()
+        if not force:
+            cached = probe_cache.get(file_path, verify_hash=verify_hash)
+            if cached is not None:
+                return cached
+
+        media_file = MediaProbe.probe(file_path)
+        probe_cache.put(file_path, media_file)
+        return media_file
+
+    @staticmethod
+    def ensure_verified(
+        media_file: MediaFile,
+        cache: Optional[ProbeCache] = None,
+    ) -> MediaFile:
+        """
+        Verify a MediaFile that was loaded via fast stat-only cache lookup.
+        Re-probes automatically if its mini_hash does not match disk.
+        """
+        if not getattr(media_file, "_from_disk_cache", False):
+            return media_file
+
+        probe_cache = cache or get_probe_cache()
+        if probe_cache.verify_cached_entry(media_file):
+            setattr(media_file, "_from_disk_cache", False)
+            return media_file
+
+        return MediaProbe.probe_cached(media_file.path, force=True, cache=probe_cache)
 
     @staticmethod
     def _estimate_bit_rate(track: Track) -> Optional[int]:

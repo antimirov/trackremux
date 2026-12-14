@@ -51,11 +51,11 @@ class TrackEditor:
     def __init__(self, app, file_path_or_media, back_view=None, batch_group=None):
         self.app = app
         if hasattr(file_path_or_media, "path"):  # It's a MediaFile
-            self.media_file = file_path_or_media
-            self.file_path = file_path_or_media.path
+            self.media_file = MediaProbe.ensure_verified(file_path_or_media)
+            self.file_path = self.media_file.path
         else:
             self.file_path = file_path_or_media
-            self.media_file = MediaProbe.probe(file_path_or_media)
+            self.media_file = MediaProbe.probe_cached(file_path_or_media, verify_hash=True)
         self.back_view = back_view
         self.batch_group = batch_group
         self.selected_idx = 0
@@ -293,7 +293,7 @@ class TrackEditor:
 
                     try:
                         # Probe it
-                        ext_media = MediaProbe.probe(full)
+                        ext_media = MediaProbe.probe_cached(full)
 
                         # Determine language from RELATIVE path (to include folder names)
                         rel_path = os.path.relpath(full, directory)
@@ -324,7 +324,7 @@ class TrackEditor:
             return
 
         try:
-            existing_media = MediaProbe.probe(self.output_name)
+            existing_media = MediaProbe.probe_cached(self.output_name)
             # Match streams greedily by type and language
             # We assume order is preserved (source stream #1 comes before #2)
             matched_indices = []
@@ -1746,7 +1746,7 @@ class TrackEditor:
                             continue
                             
                         try:
-                            media_b = MediaProbe.probe(dpath)
+                            media_b = MediaProbe.probe_cached(dpath)
                             o, c = DonorAligner.align_best_track(
                                 media_a.path, target_stream, dpath, media_b.tracks, env_a=env_a
                             )
@@ -1792,7 +1792,7 @@ class TrackEditor:
                     from ..core.probe import MediaProbe
                     from ..core.donor import DonorAligner
                     media_a = self.media_file
-                    media_b = MediaProbe.probe(donor_path)
+                    media_b = MediaProbe.probe_cached(donor_path)
                     
                     if cached_conf is None:
                         target_stream = media_a.tracks[self._donor_target_idx].index

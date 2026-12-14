@@ -205,6 +205,14 @@ class TrackRemuxApp:
             elif hasattr(self, "scanner"):
                 self.scanner.stop()
 
+            # Close global probe cache cleanly
+            try:
+                from ..core.cache import get_probe_cache
+
+                get_probe_cache().close()
+            except Exception:
+                pass
+
     def switch_view(self, new_view):
         self.current_view = new_view
 

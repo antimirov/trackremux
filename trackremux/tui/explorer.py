@@ -5,6 +5,7 @@ import time
 import unicodedata
 
 from ..core.batch import BatchDetector
+from ..core.cache import get_probe_cache
 from ..core.converter import MediaConverter
 from ..core.probe import MediaProbe
 from .batch_selector import BatchSelectorView
@@ -158,46 +159,110 @@ class FileExplorer:
     def _async_load(self):
         """Load directory contents in background to allow immediate UI render."""
         try:
-            self.dirs, self.files = self._get_items_separated()
+            self.dirs, self.files, file_stats, local_converted = self._scan_directory()
             self.filenames = self.dirs + self.files
             self.total_count = len(self.files)
 
-            # Quick size check immediately
-            self._quick_size_check()
+            # Seed file sizes from scandir stat results and apply bulk cache lookup
+            cache_hits = get_probe_cache().get_many(self.path, file_stats)
+            self._apply_initial_metadata(file_stats, cache_hits, local_converted)
 
-            # Submit probing tasks to global scanner (Background default for everything)
-            self._submit_scan_tasks()
-        except:
+            # Submit only uncached files to the background scanner
+            uncached_files = [f for f in self.files if f not in cache_hits]
+            if uncached_files:
+                self._submit_scan_tasks(files=uncached_files)
+        except Exception:
             pass
         finally:
             self.loading = False
             # Force refresh if possible?
             # The app loop handles it via timeout, so it will appear on next tick.
 
-    def _quick_size_check(self):
-        """Fast pass to get file sizes before probing."""
-        for f in self.files:
+    def _apply_initial_metadata(self, file_stats, cache_hits, local_converted):
+        """Populate metadata with cache hits and unprobed placeholders in one pass."""
+        donor_cache = getattr(self.app, "donor_cache", None)
+        scanner = getattr(self.app, "scanner", None)
+
+        with self.metadata_lock:
+            for f in self.files:
+                if f in cache_hits:
+                    media = cache_hits[f]
+                    media.probed = True
+                    self.metadata[f] = media
+                    if scanner is not None:
+                        scanner.seed_cached(media.path, media)
+                    if donor_cache is not None:
+                        donor_cache.register(media.path, media.duration)
+                elif f not in self.metadata:
+                    size = file_stats[f][0] if f in file_stats else 0
+                    self.metadata[f] = type(
+                        "obj",
+                        (object,),
+                        {"size_bytes": size, "probed": False, "tracks": [], "filename": f},
+                    )
+            self.probed_count = sum(
+                1 for m in self.metadata.values() if getattr(m, "probed", False)
+            )
+
+        if cache_hits:
+            self._bulk_check_converted_status(list(cache_hits.keys()), local_converted)
+            if self.probed_count >= 2:
+                self._detect_batches()
+
+    def _bulk_check_converted_status(self, filenames, local_converted):
+        """Check converted counterparts for many files using directory listings (4 stats max)."""
+        if not filenames:
+            return
+
+        current_dir_name = os.path.basename(os.path.normpath(self.path))
+        cwd = os.getcwd()
+        batch_cwd_dir = os.path.join(cwd, f"converted_{current_dir_name}")
+        batch_remote_dir = os.path.join(
+            os.path.dirname(os.path.normpath(self.path)),
+            f"converted_{current_dir_name}",
+        )
+
+        def _safe_listdir(dir_path):
             try:
-                full_path = os.path.join(self.path, f)
-                # No need to check isdir here, self.files only contains files
-                size = os.path.getsize(full_path)
-                with self.metadata_lock:
-                    if f not in self.metadata:
-                        self.metadata[f] = type(
-                            "obj",
-                            (object,),
-                            {"size_bytes": size, "probed": False, "tracks": [], "filename": f},
-                        )
-            except:
-                pass
+                return set(os.listdir(dir_path))
+            except OSError:
+                return set()
 
-    def _submit_scan_tasks(self, force=False):
+        cwd_entries = {e for e in _safe_listdir(cwd) if e.startswith("converted_")}
+        batch_cwd_entries = _safe_listdir(batch_cwd_dir)
+        batch_remote_entries = _safe_listdir(batch_remote_dir)
+
+        updates = {}
+        for filename in filenames:
+            base_name = os.path.splitext(filename)[0]
+            conv_name = "converted_" + filename
+            batch_name = f"{base_name}.mkv"
+
+            output_path = None
+            if conv_name in cwd_entries:
+                output_path = os.path.join(cwd, conv_name)
+            elif conv_name in local_converted:
+                output_path = os.path.join(self.path, conv_name)
+            elif batch_name in batch_cwd_entries:
+                output_path = os.path.join(batch_cwd_dir, batch_name)
+            elif batch_name in batch_remote_entries:
+                output_path = os.path.join(batch_remote_dir, batch_name)
+
+            if output_path:
+                updates[filename] = output_path
+
+        if updates:
+            with self.metadata_lock:
+                for filename, output_path in updates.items():
+                    self.metadata[f"{filename}_has_converted"] = True
+                    self.metadata[f"{filename}_output_path"] = output_path
+
+    def _submit_scan_tasks(self, force=False, files=None):
         """Submit files to the global scanner background queue."""
+        target_files = self.files if files is None else files
         tasks = []
-        for f in self.files:
+        for f in target_files:
             full_path = os.path.join(self.path, f)
-            # No isdir check needed
-
             # We pass the filename as context to the callback so we know which entry to update
             tasks.append((full_path, lambda p, m, fname=f: self._on_probe_complete(fname, m)))
 
@@ -297,9 +362,11 @@ class FileExplorer:
                 self.metadata[f"{filename}_output_path"] = output_path
 
 
-    def _get_items_separated(self):
+    def _scan_directory(self):
         extensions = (".mkv", ".mp4", ".avi", ".mov", ".m4v")
         dirs, files = [], []
+        file_stats = {}
+        local_converted = set()
         try:
             with os.scandir(self.path) as it:
                 for entry in it:
@@ -309,14 +376,23 @@ class FileExplorer:
                         if not entry.name.startswith("converted_"):
                             dirs.append(entry.name)
                     elif entry.is_file():
-                        if entry.name.lower().endswith(extensions) and not entry.name.startswith(
-                            "converted_"
-                        ):
+                        if entry.name.startswith("converted_"):
+                            local_converted.add(entry.name)
+                        elif entry.name.lower().endswith(extensions):
                             files.append(entry.name)
+                            try:
+                                st = entry.stat(follow_symlinks=False)
+                                file_stats[entry.name] = (st.st_size, st.st_mtime_ns)
+                            except OSError:
+                                pass
 
-            return sorted(dirs), sorted(files)
+            return sorted(dirs), sorted(files), file_stats, local_converted
         except Exception:
-            return [], []
+            return [], [], {}, set()
+
+    def _get_items_separated(self):
+        dirs, files, _, _ = self._scan_directory()
+        return dirs, files
 
 
     def _prioritize_visible(self, force=False):
@@ -668,7 +744,7 @@ class FileExplorer:
                                     from ..core.converter import MediaConverter
                                     from ..core.probe import MediaProbe
 
-                                    ex_media = MediaProbe.probe(path)
+                                    ex_media = MediaProbe.probe_cached(path)
                                     is_t = False
                                     for ex_track in ex_media.tracks:
                                         lower_tags = {
@@ -840,9 +916,6 @@ class FileExplorer:
 
         self.app.stdscr.refresh()
 
-        # Trigger prioritization for current view
-        self._prioritize_visible()
-
     def handle_input(self, key):
         height, width = self.app.stdscr.getmaxyx()
         sorted_files = self._get_sorted_files()
@@ -883,8 +956,6 @@ class FileExplorer:
                         self.metadata[f].probed = False
                 self.probed_count = 0
 
-            self._submit_scan_tasks(force=True)
-            # Also prioritize visible immediately
             self._submit_scan_tasks(force=True)
             # Also prioritize visible immediately
             self._prioritize_visible(force=True)

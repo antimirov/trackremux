@@ -7,21 +7,27 @@ from .probe import MediaProbe
 
 
 class GlobalScanner:
-    def __init__(self):
+    def __init__(self, cache=None):
         self.priority_queue = collections.deque()
         self.background_queue = collections.deque()
         self.processed_files = {}  # Cache: path -> MediaFile object
+        self.cache = cache
         self.queue_lock = threading.Lock()
         self.running = True
         self.thread = threading.Thread(target=self._worker, daemon=True)
         self.thread.start()
+
+    def seed_cached(self, file_path: str, media) -> None:
+        """Register an already-cached MediaFile in the in-memory session map."""
+        with self.queue_lock:
+            self.processed_files[file_path] = media
 
     def add_priority_items(self, items, clear_priority=False, force=False):
         """
         Add items to the FRONT of the priority queue.
         items: list of tuples (file_path, callback)
         clear_priority: If True, remove all pending priority tasks first (good for view switching).
-        force: If True, re-scan even if already processed.
+        force: If True, re-scan even if already processed or cached.
         """
         with self.queue_lock:
             if clear_priority:
@@ -31,26 +37,33 @@ class GlobalScanner:
                 for path, _ in items:
                     self.processed_files.pop(path, None)
 
+            existing_priority = {item[0] for item in self.priority_queue}
+
             # We reverse to keep the order within the added batch correct when pushing to front
             # e.g. [A, B, C] -> push C, then B, then A -> Queue: [A, B, C, ...]
-            for item in reversed(items):
-                # Push to front for immediate prioritization.
-                # Process item even if duplicate in queue for task safety.
-                self.priority_queue.appendleft(item)
+            for path, callback in reversed(items):
+                if not force and (path in self.processed_files or path in existing_priority):
+                    continue
+                self.priority_queue.appendleft((path, callback, force))
+                existing_priority.add(path)
 
     def add_background_items(self, items, force=False):
         """
         Add items to the BACK of the queue.
         items: list of tuples (file_path, callback)
-        force: If True, re-scan even if already processed.
+        force: If True, re-scan even if already processed or cached.
         """
         with self.queue_lock:
             if force:
                 for path, _ in items:
                     self.processed_files.pop(path, None)
 
-            for item in items:
-                self.background_queue.append(item)
+            existing_bg = {item[0] for item in self.background_queue}
+            for path, callback in items:
+                if not force and (path in self.processed_files or path in existing_bg):
+                    continue
+                self.background_queue.append((path, callback, force))
+                existing_bg.add(path)
 
     def stop(self):
         self.running = False
@@ -73,30 +86,33 @@ class GlobalScanner:
                 time.sleep(0.1)
                 continue
 
-            file_path, callback = task
+            file_path, callback, force = task
 
             # Check if already processed to avoid re-work
-            if file_path in self.processed_files:
-                if callback:
-                    try:
-                        callback(file_path, self.processed_files[file_path])
-                    except Exception:
-                        pass
-                continue
+            if not force:
+                with self.queue_lock:
+                    cached = self.processed_files.get(file_path)
+                if cached is not None:
+                    if callback:
+                        try:
+                            callback(file_path, cached)
+                        except Exception:
+                            pass
+                    continue
 
             if not os.path.exists(file_path):
                 continue
 
             try:
-                # Probe the file
-                # This is blocking and can be slow
-                media = MediaProbe.probe(file_path)
+                # Probe the file (uses SQLite cache + mini-hash fallback unless force=True)
+                media = MediaProbe.probe_cached(file_path, force=force, cache=self.cache)
+
+                with self.queue_lock:
+                    self.processed_files[file_path] = media
 
                 # Signal completion
                 if callback:
                     callback(file_path, media)
-
-                self.processed_files[file_path] = media
             except Exception:
                 # pass or log
                 pass
