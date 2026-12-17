@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.14.3] - 2026-12-17
+
+### Fixed
+- **Surface Probe Failures in Media Browser**: `GlobalScanner._worker()` previously swallowed exceptions from `MediaProbe.probe_cached()` without invoking the completion callback, leaving unprobeable files (such as broken `ffprobe` installs or corrupt containers) stuck indefinitely on `Scanning:` and `[ .. probing .. ]`. Failed files now populate `MediaFile.probe_error`, advance scan completion, display a red `[       PROBE ERROR       ]` badge and `Scan Complete (N failed)` status, and show the underlying error message above the footer while still allowing `[R]escan` to retry.
+
 ## [0.14.2] - 2026-12-14
 
 ### Fixed

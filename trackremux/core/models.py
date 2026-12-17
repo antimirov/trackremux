@@ -133,6 +133,7 @@ class MediaFile:
     duration: float = 0.0
     size_bytes: int = 0
     tracks: List[Track] = field(default_factory=list)
+    probe_error: Optional[str] = None
 
     @property
     def video_tracks(self) -> List[Track]:
