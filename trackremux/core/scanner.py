@@ -3,6 +3,7 @@ import os
 import threading
 import time
 
+from .models import MediaFile
 from .probe import MediaProbe
 
 
@@ -101,18 +102,42 @@ class GlobalScanner:
                     continue
 
             if not os.path.exists(file_path):
+                media = MediaFile(
+                    path=file_path,
+                    filename=os.path.basename(file_path),
+                    probe_error="File not found",
+                )
+                with self.queue_lock:
+                    self.processed_files[file_path] = media
+                if callback:
+                    try:
+                        callback(file_path, media)
+                    except Exception:
+                        pass
                 continue
 
             try:
                 # Probe the file (uses SQLite cache + mini-hash fallback unless force=True)
                 media = MediaProbe.probe_cached(file_path, force=force, cache=self.cache)
+            except Exception as exc:
+                try:
+                    size_bytes = os.path.getsize(file_path)
+                except OSError:
+                    size_bytes = 0
+                err_msg = str(exc).strip() or type(exc).__name__
+                media = MediaFile(
+                    path=file_path,
+                    filename=os.path.basename(file_path),
+                    size_bytes=size_bytes,
+                    probe_error=err_msg,
+                )
 
-                with self.queue_lock:
-                    self.processed_files[file_path] = media
+            with self.queue_lock:
+                self.processed_files[file_path] = media
 
-                # Signal completion
-                if callback:
+            # Signal completion
+            if callback:
+                try:
                     callback(file_path, media)
-            except Exception:
-                # pass or log
-                pass
+                except Exception:
+                    pass

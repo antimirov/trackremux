@@ -323,6 +323,73 @@ class ProbeCacheTests(unittest.TestCase):
             self.assertEqual(len(donor_cache._registry), 2)
         scanner.stop()
 
+    def test_global_scanner_and_explorer_surface_probe_errors(self):
+        import time
+
+        movie_dir = os.path.join(self.tmpdir, "MoviesErr")
+        broken_path = self._create_file("MoviesErr/Broken.mkv", b"B" * 80_000)
+
+        scanner = GlobalScanner(cache=self.cache)
+
+        class DummyScreen:
+            def __init__(self):
+                self.lines = []
+
+            def erase(self):
+                self.lines.clear()
+
+            def getmaxyx(self):
+                return (24, 100)
+
+            def attron(self, *args):
+                pass
+
+            def attroff(self, *args):
+                pass
+
+            def addstr(self, y, x, text, *args):
+                self.lines.append((y, x, text))
+
+            def refresh(self):
+                pass
+
+        class DummyApp:
+            mouse_enabled = False
+
+            def __init__(self):
+                self.stdscr = DummyScreen()
+                self.scanner = scanner
+
+        app = DummyApp()
+
+        def failing_probe(_path):
+            raise Exception("ffprobe failed: Library not loaded: libx265.217.dylib")
+
+        with mock.patch("trackremux.tui.explorer.get_probe_cache", return_value=self.cache), mock.patch.object(
+            MediaProbe, "probe", side_effect=failing_probe
+        ), mock.patch("curses.color_pair", return_value=0):
+            explorer = FileExplorer(app, movie_dir)
+            deadline = time.time() + 3.0
+            while time.time() < deadline:
+                if not explorer.loading and explorer.probed_count == 1:
+                    break
+                time.sleep(0.02)
+
+            self.assertFalse(explorer.loading)
+            self.assertEqual(explorer.probed_count, 1)
+            self.assertEqual(explorer.total_count, 1)
+            self.assertEqual(explorer.probe_error_count, 1)
+            self.assertIn("libx265.217.dylib", explorer.last_probe_error)
+            self.assertIn(broken_path, scanner.processed_files)
+            self.assertIsNotNone(scanner.processed_files[broken_path].probe_error)
+
+            explorer.draw()
+            rendered = "\n".join(text for _, _, text in app.stdscr.lines)
+            self.assertIn("Scan Complete (1 failed)", rendered)
+            self.assertIn("PROBE ERROR", rendered)
+            self.assertIn("Probe error: ffprobe failed: Library not loaded: libx265.217.dylib", rendered)
+        scanner.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -78,6 +78,8 @@ class FileExplorer:
         self.sort_reverse = False
         self.probed_count = 0
         self.total_count = 0
+        self.probe_error_count = 0
+        self.last_probe_error = None
         self.batches = []  # Detected BatchGroup objects
 
         # Cache for expensive DTS>AC3 probe checks: { filename: bool }
@@ -276,7 +278,9 @@ class FileExplorer:
             probed_files = [
                 m
                 for m in self.metadata.values()
-                if getattr(m, "probed", False) and hasattr(m, "tracks")
+                if getattr(m, "probed", False)
+                and hasattr(m, "tracks")
+                and not getattr(m, "probe_error", None)
             ]
 
         # Don't run if we have very strictly few files?
@@ -314,6 +318,11 @@ class FileExplorer:
             self.probed_count = sum(
                 1 for m in self.metadata.values() if getattr(m, "probed", False)
             )
+            self.probe_error_count = sum(
+                1 for m in self.metadata.values() if getattr(m, "probe_error", None)
+            )
+            if getattr(media, "probe_error", None):
+                self.last_probe_error = media.probe_error
 
         # Seed donors cache with this file's path and duration
         donor_cache = getattr(self.app, "donor_cache", None)
@@ -550,6 +559,8 @@ class FileExplorer:
         with self.metadata_lock:
             p_count = self.probed_count
             t_count = self.total_count
+            err_count = self.probe_error_count
+            last_err = self.last_probe_error
 
         # Batch Indicator in Header
 
@@ -559,18 +570,23 @@ class FileExplorer:
                 bar_len = 10
                 filled = int(p_count / t_count * bar_len)
                 bar = "#" * filled + "-" * (bar_len - filled)
-                progress_text = f" Scanning: [{bar}] {p_count}/{t_count} "
+                err_suffix = f" ({err_count} err)" if err_count > 0 else ""
+                progress_text = f" Scanning: [{bar}] {p_count}/{t_count}{err_suffix} "
                 # Position after the Media Browser info
                 start_col = header_end + 2
                 if width > start_col + len(progress_text):
                     safe_addstr(self.app.stdscr, 0, start_col, progress_text, curses.color_pair(2))
             else:
-                # Brief completion message
-                complete_text = " Scan Complete "
+                if err_count > 0:
+                    complete_text = f" Scan Complete ({err_count} failed) "
+                    complete_attr = curses.color_pair(4) | curses.A_BOLD
+                else:
+                    complete_text = " Scan Complete "
+                    complete_attr = curses.color_pair(2) | curses.A_BOLD
                 start_col = header_end + 2
                 if width > start_col + len(complete_text):
                     safe_addstr(
-                        self.app.stdscr, 0, start_col, complete_text, curses.color_pair(2) | curses.A_BOLD
+                        self.app.stdscr, 0, start_col, complete_text, complete_attr
                     )
 
         # Sorted By Label (right-aligned)
@@ -679,7 +695,15 @@ class FileExplorer:
 
                 media = self.metadata.get(filename)
 
-            if media and getattr(media, "probed", False):
+            if media and getattr(media, "probe_error", None):
+                size_mb = media.size_bytes / 1024 / 1024
+                size_str = format_size(size_mb, precision=1)
+                display_filename = get_display_name(filename, name_col_width).ljust(name_col_width)
+                err_badge = f"[ {'PROBE ERROR':^23} ]"
+                line = f" {err_badge} {display_filename} {' ':15}  {size_str:>10}"
+                if idx != self.selected_idx:
+                    attr = curses.color_pair(4) | curses.A_BOLD
+            elif media and getattr(media, "probed", False):
                 audio_tracks = [t for t in media.tracks if t.codec_type == "audio"]
                 audio_size_mb = 0
                 any_estimated = False
@@ -868,6 +892,7 @@ class FileExplorer:
                 attr,
             )
 
+        self._draw_probe_error_banner(height, width, sorted_files, err_count, last_err)
         self._draw_footer(height, width)
 
         if self.confirming_quit:
@@ -893,6 +918,35 @@ class FileExplorer:
 
         # Trigger prioritization for current view
         self._prioritize_visible()
+
+    def _draw_probe_error_banner(self, height, width, sorted_files, err_count, last_err):
+        """Show the active probe failure reason above the footer so errors aren't silent."""
+        if height < 4 or width < 10:
+            return
+
+        selected_err = None
+        if sorted_files and 0 <= self.selected_idx < len(sorted_files):
+            sel_name = sorted_files[self.selected_idx]
+            with self.metadata_lock:
+                sel_media = self.metadata.get(sel_name)
+            selected_err = getattr(sel_media, "probe_error", None)
+
+        if selected_err:
+            err_line = next((ln.strip() for ln in selected_err.splitlines() if ln.strip()), selected_err)
+            msg = f" Probe error: {err_line}"
+        elif err_count > 0:
+            detail = ""
+            if last_err:
+                err_line = next((ln.strip() for ln in last_err.splitlines() if ln.strip()), last_err)
+                detail = f": {err_line}"
+            msg = f" {err_count} file(s) failed to probe{detail}"
+        else:
+            return
+
+        max_len = max(1, width - 1)
+        if len(msg) > max_len:
+            msg = msg[: max(1, max_len - 3)] + "..."
+        safe_addstr(self.app.stdscr, height - 2, 0, msg.ljust(max_len), curses.color_pair(4))
 
     def _build_footer_parts(self, width):
         """Return (left_text, right_text, x_pos) shared between rendering and mouse hitboxes."""
@@ -989,7 +1043,11 @@ class FileExplorer:
                         # Keep the object but set probed=False to avoid flicker
                         # but we want scanning text to appear.
                         self.metadata[f].probed = False
+                        if hasattr(self.metadata[f], "probe_error"):
+                            self.metadata[f].probe_error = None
                 self.probed_count = 0
+                self.probe_error_count = 0
+                self.last_probe_error = None
 
             self._submit_scan_tasks(force=True)
             # Also prioritize visible immediately
@@ -1076,7 +1134,7 @@ class FileExplorer:
                                 self.app.switch_view(
                                     TrackEditor(
                                         self.app,
-                                        media if media and getattr(media, "probed", False) else file_path,
+                                        media if media and getattr(media, "probed", False) and not getattr(media, "probe_error", None) else file_path,
                                         back_view=self,
                                     )
                                 )
@@ -1139,4 +1197,4 @@ class FileExplorer:
                 else:
                     # Metadata is keyed by filename (basename), not full path
                     media = self.metadata.get(filename)
-                    self.app.switch_view(TrackEditor(self.app, media if media and getattr(media, "probed", False) else file_path, back_view=self))
+                    self.app.switch_view(TrackEditor(self.app, media if media and getattr(media, "probed", False) and not getattr(media, "probe_error", None) else file_path, back_view=self))
