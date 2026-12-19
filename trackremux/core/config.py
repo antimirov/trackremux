@@ -9,13 +9,14 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, List, Optional
+from typing import TYPE_CHECKING, Any, List, Optional
 
-try:
-    import tomllib  # Python 3.11+
-except ImportError:  # pragma: no cover - Python 3.10 fallback
-    tomllib = None  # type: ignore[assignment]
+if sys.version_info >= (3, 11):
+    import tomllib
+else:  # pragma: no cover - Python 3.10 fallback
+    tomllib: Any = None
 
 from .languages import LANGUAGE_MAP
 
@@ -117,7 +118,7 @@ class AppConfig:
                     enabled_audio_by_lang[lang].append(t)
 
             from .converter import MediaConverter
-            for lang, tracks in enabled_audio_by_lang.items():
+            for _lang, tracks in enabled_audio_by_lang.items():
                 # Only prefer AC3 if there is a *main* (default) AC3 track,
                 # not a commentary or other secondary AC3 track.
                 has_default_ac3 = any(

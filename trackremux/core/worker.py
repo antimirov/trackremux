@@ -1,13 +1,12 @@
+import logging
 import threading
 import time
-import logging
 from typing import Optional
 
-from .queue import QueueManager, QueuedTask
+from ..tui.progress import atomic_finalize, resolve_output_path, resolve_staging_path
 from .converter import MediaConverter
 from .history import save_command
-from ..tui.progress import resolve_output_path, resolve_staging_path, atomic_finalize
-
+from .queue import QueuedTask, QueueManager
 
 logger = logging.getLogger(__name__)
 

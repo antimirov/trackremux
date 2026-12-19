@@ -197,6 +197,7 @@ class ProbeCacheTests(unittest.TestCase):
 
         # Now cache holds updated mini_hash -> second verify does NOT re-probe
         cached_again = self.cache.get(fpath)
+        assert cached_again is not None
         with mock.patch.object(MediaProbe, "probe") as mock_probe2:
             verified2 = MediaProbe.ensure_verified(cached_again, cache=self.cache)
             mock_probe2.assert_not_called()
@@ -292,6 +293,8 @@ class ProbeCacheTests(unittest.TestCase):
 
         class DummyApp:
             stdscr = None
+            scanner: GlobalScanner | None = None
+            donor_cache: DonorCache | None = None
 
         app = DummyApp()
         app.scanner = scanner
@@ -379,6 +382,7 @@ class ProbeCacheTests(unittest.TestCase):
             self.assertEqual(explorer.probed_count, 1)
             self.assertEqual(explorer.total_count, 1)
             self.assertEqual(explorer.probe_error_count, 1)
+            assert explorer.last_probe_error is not None
             self.assertIn("libx265.217.dylib", explorer.last_probe_error)
             self.assertIn(broken_path, scanner.processed_files)
             self.assertIsNotNone(scanner.processed_files[broken_path].probe_error)

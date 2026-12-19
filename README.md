@@ -199,7 +199,7 @@ See [ROADMAP.md](ROADMAP.md) for the full feature roadmap. Highlights:
 
 Releases are automated via GitHub Actions using `uv`:
 
-- **CI** ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)): Runs on pushes and pull requests to `main`, verifying compilation (`compileall`), CLI startup, `uv build`, and isolated wheel installation.
+- **CI** ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)): Runs on pushes to all branches (`**`), all pull requests, and manual `workflow_dispatch`, verifying compilation (`compileall`), linting (`ruff` + `flake8`), type checking (`ty` + `mypy`), unit tests, CLI startup (`--version`), `uv build`, and isolated wheel installation.
 - **Release** ([`.github/workflows/release.yml`](.github/workflows/release.yml)): Triggers on `v*` tag pushes (or manual `workflow_dispatch`), verifies that the tag matches `pyproject.toml`, builds the wheel and sdist with `uv build`, publishes to PyPI with `uv publish` (using `UV_PUBLISH_USERNAME` and `UV_PUBLISH_PASSWORD` repository secrets), and creates/updates the GitHub Release with `CHANGELOG.md` notes and `dist/*` artifacts.
 
 To cut a new release:

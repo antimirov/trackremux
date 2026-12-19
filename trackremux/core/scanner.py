@@ -74,12 +74,10 @@ class GlobalScanner:
     def _worker(self):
         while self.running:
             task = None
-            is_priority = False
 
             with self.queue_lock:
                 if self.priority_queue:
                     task = self.priority_queue.popleft()
-                    is_priority = True
                 elif self.background_queue:
                     task = self.background_queue.popleft()
 

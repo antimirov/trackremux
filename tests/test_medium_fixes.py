@@ -79,6 +79,8 @@ class MediumFixesTests(unittest.TestCase):
             stdscr = scr
             config = AppConfig()
             mouse_enabled = True
+            queue_manager: QueueManager
+            queue_worker: mock.Mock
 
             class settings:
                 convert_audio = False
