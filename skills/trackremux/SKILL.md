@@ -45,7 +45,11 @@ agent or script.
    - `--filter`: `all`, `dts` (`dts`/`dts-hd` only), `hd` (`truehd`, `pcm_*`,
      `dts`, `dts-hd`, `flac`).
    - Other useful flags: `--search QUERY`, `--limit N`, `--tracks`, `--force`
-     (bypass SQLite probe cache).
+     (bypass SQLite probe cache), `-v`/`--verbose` (live progress logs to
+     `stderr`), `--debug` (per-file `stat` timings, cache DB path, full tracebacks
+     on interrupt). Logs always go to `stderr`, so `--json` stdout stays clean.
+     Note: root `trackremux -v` still prints version; place `-v` after the
+     subcommand (or use `--verbose`/`--debug` before or after it).
    - Always check `probe_errors` / per-file `probe_error` in the JSON output.
 
 2. **Inspect streams** before editing:
@@ -171,3 +175,5 @@ trackremux cleanup /path/to/library --json    # remove leftover .trackremux_tras
   or queue task)
 - `2`: argument error, or bare `trackremux` / `trackremux <path>` invoked in a
   non-interactive terminal without a CLI subcommand
+- `130`: interrupted (`Ctrl-C` / `KeyboardInterrupt`; pass `--debug` for full
+  traceback)

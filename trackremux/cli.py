@@ -15,6 +15,7 @@ import os
 import shlex
 import shutil
 import sys
+import time
 from typing import Any, Optional, Sequence
 
 from .core.batch import BatchDetector
@@ -30,6 +31,7 @@ from .core.library import (
     discover_external_tracks,
     filter_and_sort_media,
     find_converted_output,
+    find_converted_outputs,
     find_donor_candidates,
     format_duration,
     format_size_bytes,
@@ -84,6 +86,69 @@ def _wants_json(args: argparse.Namespace) -> bool:
     return bool(getattr(args, "json", False) or getattr(args, "format", "text") == "json")
 
 
+class _CliLogger:
+    """Timestamped stderr logger so verbose/debug logs never pollute JSON stdout."""
+
+    def __init__(self, *, verbose: bool = False, debug: bool = False) -> None:
+        self.debug_enabled = debug
+        self.verbose_enabled = verbose or debug
+        self._start = time.monotonic()
+
+    def _write(self, level: str, message: str) -> None:
+        elapsed = time.monotonic() - self._start
+        print(f"[{elapsed:7.2f}s] [{level}] {message}", file=sys.stderr, flush=True)
+
+    def info(self, message: str) -> None:
+        if self.verbose_enabled:
+            self._write("INFO", message)
+
+    def debug(self, message: str) -> None:
+        if self.debug_enabled:
+            self._write("DEBUG", message)
+
+    def handle_scan_event(self, event: str, data: dict[str, Any]) -> None:
+        if not self.verbose_enabled:
+            return
+        if event == "scandir_start":
+            self.info(f"Scanning directory: {data['dir_path']}")
+        elif event == "scandir_done":
+            self.info(
+                f"Listed {data['files']} media file(s), {data['dirs']} subdir(s) "
+                f"in {data['elapsed_ms']} ms"
+            )
+        elif event == "scandir_error":
+            self.info(f"Skipping unreadable directory {data['dir_path']}: {data['error']}")
+        elif event == "stat_done":
+            self.debug(
+                f"stat {data['path']} ({data['size_bytes']} B) in {data['elapsed_ms']} ms"
+            )
+        elif event == "stat_error":
+            self.debug(f"stat error {data['path']}: {data['error']}")
+        elif event == "cache_lookup_done":
+            self.info(
+                f"Probe cache: {data['hits']} hit(s), {data['misses']} to probe "
+                f"({data['elapsed_ms']} ms)"
+            )
+            self.debug(f"Probe cache DB: {data['cache_db']}")
+        elif event == "probe_start":
+            self.info(f"[{data['index']}/{data['total']}] Probing {data['path']} ...")
+        elif event == "probe_done":
+            if data["error"]:
+                self.info(
+                    f"[{data['index']}/{data['total']}] ERROR in {data['elapsed_ms']} ms: "
+                    f"{data['error']}"
+                )
+            else:
+                self.info(
+                    f"[{data['index']}/{data['total']}] Done ({data['tracks']} track(s)) "
+                    f"in {data['elapsed_ms']} ms"
+                )
+
+
+def _get_logger(args: argparse.Namespace) -> _CliLogger:
+    return getattr(args, "_logger", _CliLogger())
+
+
 def _add_format_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--format",
@@ -95,6 +160,17 @@ def _add_format_args(parser: argparse.ArgumentParser) -> None:
         "--json",
         action="store_true",
         help="Shorthand for --format json",
+    )
+    parser.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="Print live progress logs to stderr",
+    )
+    parser.add_argument(
+        "--debug",
+        action="store_true",
+        help="Print detailed debug timings and full tracebacks on interrupt to stderr",
     )
 
 
@@ -292,8 +368,18 @@ def _format_track_line(track: Track, pos: int, *, show_enabled: bool = True) -> 
 
 
 def _cmd_scan(args: argparse.Namespace) -> int:
+    log = _get_logger(args)
     target = os.path.abspath(args.path)
-    items = scan_media_path(target, recursive=args.recursive, force=args.force)
+    log.debug(
+        f"scan target={target} recursive={args.recursive} force={args.force} "
+        f"sort={args.sort} filter={args.filter}"
+    )
+    items = scan_media_path(
+        target,
+        recursive=args.recursive,
+        force=args.force,
+        on_event=log.handle_scan_event,
+    )
     base_dir = target if os.path.isdir(target) else os.path.dirname(target)
     filtered = filter_and_sort_media(
         items,
@@ -305,12 +391,18 @@ def _cmd_scan(args: argparse.Namespace) -> int:
         base_dir=base_dir,
         limit=args.limit,
     )
+    conv_t0 = time.monotonic()
+    converted_map = find_converted_outputs([m.path for m in filtered])
+    log.debug(
+        f"Checked converted counterparts for {len(filtered)} file(s) "
+        f"in {round((time.monotonic() - conv_t0) * 1000, 1)} ms"
+    )
 
     if _wants_json(args):
         entries = [
             media_to_dict(
                 m,
-                converted_path=find_converted_output(m.path),
+                converted_path=converted_map.get(m.path),
                 include_tracks=args.tracks,
             )
             for m in filtered
@@ -355,7 +447,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
         langs = ",".join(t.display_language for t in m.audio_tracks if t.display_language) or "und"
         if len(langs) > 16:
             langs = langs[:13] + "..."
-        conv = " [converted]" if find_converted_output(m.path) else ""
+        conv = " [converted]" if converted_map.get(m.path) else ""
         print(
             f"{badge:<5} {len(m.audio_tracks):>3} {len(m.tracks):>3} {audio_sz:>10} {size_str:>9} "
             f"{format_duration(m.duration):>10} {langs:<16} {display_name}{conv}"
@@ -407,8 +499,11 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
 
 
 def _cmd_batches(args: argparse.Namespace) -> int:
+    log = _get_logger(args)
     target = os.path.abspath(args.path)
-    items = scan_media_path(target, recursive=False, force=args.force)
+    items = scan_media_path(
+        target, recursive=False, force=args.force, on_event=log.handle_scan_event
+    )
     probed = [m for m in items if not m.probe_error]
     groups = BatchDetector.detect_groups(probed)
 
@@ -453,6 +548,7 @@ def _cmd_donor(args: argparse.Namespace) -> int:
         print(f"Error: Search directory '{search_dir}' not found.", file=sys.stderr)
         return 1
 
+    log = _get_logger(args)
     target_media = MediaProbe.probe_cached(file_path, force=args.force)
     candidates = find_donor_candidates(
         target_media,
@@ -461,6 +557,7 @@ def _cmd_donor(args: argparse.Namespace) -> int:
         analyze=args.analyze,
         ref_track=args.ref_track,
         force=args.force,
+        on_event=log.handle_scan_event,
     )
 
     if _wants_json(args):
@@ -798,7 +895,13 @@ def _cmd_profile(args: argparse.Namespace) -> int:
         cfg = AppConfig.load(config_path)
         if cfg.load_error:
             raise ValueError(f"Failed to load config: {cfg.load_error}")
-        items = scan_media_path(args.path, recursive=args.recursive, force=args.force)
+        log = _get_logger(args)
+        items = scan_media_path(
+            args.path,
+            recursive=args.recursive,
+            force=args.force,
+            on_event=log.handle_scan_event,
+        )
         report: list[dict[str, Any]] = []
         for media in items:
             if media.probe_error:
@@ -1179,12 +1282,28 @@ def build_cli_parser(prog: str = "trackremux") -> argparse.ArgumentParser:
     return parser
 
 
-def run_cli(argv: Sequence[str], prog: str = "trackremux") -> int:
+def run_cli(
+    argv: Sequence[str],
+    prog: str = "trackremux",
+    *,
+    verbose: bool = False,
+    debug: bool = False,
+) -> int:
     """Execute a CLI subcommand invocation and return its exit code."""
     parser = build_cli_parser(prog=prog)
     args = parser.parse_args(list(argv))
+    eff_verbose = bool(verbose or getattr(args, "verbose", False))
+    eff_debug = bool(debug or getattr(args, "debug", False))
+    log = _CliLogger(verbose=eff_verbose, debug=eff_debug)
+    args._logger = log
+    log.debug(f"Dispatching CLI command: {list(argv)}")
     try:
         return int(args.handler(args))
+    except KeyboardInterrupt:
+        if eff_debug:
+            raise
+        print("\nCancelled (interrupted).", file=sys.stderr, flush=True)
+        return 130
     except (FileNotFoundError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1

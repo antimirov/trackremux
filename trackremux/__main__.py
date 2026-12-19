@@ -45,6 +45,21 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     if raw_argv and raw_argv[0] in CLI_SUBCOMMANDS:
         raise SystemExit(run_cli(raw_argv, prog=prog))
 
+    # Allow --verbose / --debug before a CLI subcommand (keep -v as --version at root).
+    lead_verbose = False
+    lead_debug = False
+    idx = 0
+    while idx < len(raw_argv) and raw_argv[idx] in ("--verbose", "--debug"):
+        if raw_argv[idx] == "--verbose":
+            lead_verbose = True
+        else:
+            lead_debug = True
+        idx += 1
+    if idx > 0 and idx < len(raw_argv) and raw_argv[idx] in CLI_SUBCOMMANDS:
+        raise SystemExit(
+            run_cli(raw_argv[idx:], prog=prog, verbose=lead_verbose, debug=lead_debug)
+        )
+
     parser = argparse.ArgumentParser(
         prog=prog,
         description=meta["Summary"] if meta else "TrackRemux TUI",
@@ -52,7 +67,23 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("path", nargs="?", default=".", help="Path to a file or directory")
-    parser.add_argument("-v", "--version", action="version", version=get_version_info())
+    parser.add_argument(
+        "-v",
+        "--version",
+        action="version",
+        version=get_version_info(),
+        help="Show version and exit (after a subcommand, -v enables verbose logs)",
+    )
+    parser.add_argument(
+        "--verbose",
+        action="store_true",
+        help="Enable live progress logs to stderr when placed before a CLI subcommand",
+    )
+    parser.add_argument(
+        "--debug",
+        action="store_true",
+        help="Enable debug timings/tracebacks to stderr when placed before a CLI subcommand",
+    )
     parser.add_argument(
         "--cleanup",
         action="store_true",

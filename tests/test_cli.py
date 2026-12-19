@@ -375,6 +375,52 @@ class CLISubcommandsTests(unittest.TestCase):
         self.assertEqual(cln["freed_bytes"], 5)
         self.assertFalse(os.path.exists(trash))
 
+    def test_verbose_debug_and_keyboard_interrupt_handling(self):
+        movie = os.path.join(self.tmpdir, "Movie.mkv")
+        conv = os.path.join(self.tmpdir, "converted_Movie.mkv")
+        for p in (movie, conv):
+            with open(p, "wb") as fh:
+                fh.write(b"x")
+
+        media = _make_media(
+            movie,
+            size_bytes=1000,
+            duration=60.0,
+            tracks=[Track(index=0, codec_name="hevc", codec_type="video")],
+        )
+        with mock.patch("trackremux.core.library.MediaProbe.probe_cached", return_value=media):
+            rc, out, err = self._run(["scan", self.tmpdir, "-v", "--json"])
+        self.assertEqual(rc, 0)
+        payload = json.loads(out)
+        self.assertEqual(payload["files"][0]["converted_path"], conv)
+        self.assertIn("Scanning directory:", err)
+        self.assertIn("Listed 1 media file(s)", err)
+
+        with mock.patch("trackremux.core.library.MediaProbe.probe_cached", return_value=media):
+            rc, out, err = self._run(["scan", self.tmpdir, "--debug", "--json"])
+        self.assertEqual(rc, 0)
+        json.loads(out)  # stdout remains pure JSON
+        self.assertIn("[DEBUG]", err)
+        self.assertIn("stat ", err)
+
+        with mock.patch("trackremux.cli.scan_media_path", side_effect=KeyboardInterrupt):
+            rc, _, err = self._run(["scan", self.tmpdir])
+        self.assertEqual(rc, 130)
+        self.assertIn("Cancelled", err)
+
+        with (
+            mock.patch("trackremux.cli.scan_media_path", side_effect=KeyboardInterrupt),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            self._run(["scan", self.tmpdir, "--debug"])
+
+        with mock.patch("trackremux.__main__.run_cli", return_value=0) as mock_run:
+            with self.assertRaises(SystemExit) as ctx:
+                entrypoint.main(["--debug", "scan", self.tmpdir])
+            self.assertEqual(ctx.exception.code, 0)
+            mock_run.assert_called_once()
+            self.assertTrue(mock_run.call_args.kwargs["debug"])
+
 
 if __name__ == "__main__":
     unittest.main()

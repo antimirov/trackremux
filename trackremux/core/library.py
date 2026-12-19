@@ -10,7 +10,8 @@ from __future__ import annotations
 
 import os
 import re
-from typing import Any, Optional
+import time
+from typing import Any, Callable, Optional
 
 from .cache import ProbeCache, get_probe_cache
 from .config import AppConfig
@@ -19,6 +20,8 @@ from .donor import DonorAligner, DonorCache
 from .languages import LANGUAGE_MAP
 from .models import MediaFile, Track
 from .probe import MediaProbe
+
+ProgressCallback = Callable[[str, dict[str, Any]], None]
 
 VIDEO_EXTENSIONS = (".mkv", ".mp4", ".avi", ".mov", ".m4v")
 AUDIO_EXTENSIONS = (".ac3", ".mka", ".dts", ".eac3", ".wav", ".flac", ".mp3", ".aac")
@@ -156,14 +159,78 @@ def find_converted_output(file_path: str, cwd: Optional[str] = None) -> Optional
     return None
 
 
+def find_converted_outputs(
+    file_paths: list[str], cwd: Optional[str] = None
+) -> dict[str, Optional[str]]:
+    """
+    Bulk-locate existing converted output counterparts using directory listings
+    (up to 4 listdir calls per unique directory instead of 4 stats per file).
+    """
+    if not file_paths:
+        return {}
+
+    active_cwd = os.getcwd() if cwd is None else os.path.abspath(cwd)
+
+    def _safe_listdir(dir_path: str) -> set[str]:
+        try:
+            return set(os.listdir(dir_path))
+        except OSError:
+            return set()
+
+    cwd_entries = {e for e in _safe_listdir(active_cwd) if e.startswith("converted_")}
+    dir_entries_cache: dict[str, set[str]] = {}
+
+    def _cached_listdir(dir_path: str) -> set[str]:
+        cached = dir_entries_cache.get(dir_path)
+        if cached is None:
+            cached = _safe_listdir(dir_path)
+            dir_entries_cache[dir_path] = cached
+        return cached
+
+    results: dict[str, Optional[str]] = {}
+    for file_path in file_paths:
+        abs_path = os.path.abspath(file_path)
+        directory = os.path.dirname(abs_path)
+        filename = os.path.basename(abs_path)
+        base_name = os.path.splitext(filename)[0]
+        dir_name = os.path.basename(os.path.normpath(directory))
+
+        conv_name = f"converted_{filename}"
+        batch_name = f"{base_name}.mkv"
+        batch_cwd_dir = os.path.join(active_cwd, f"converted_{dir_name}")
+        batch_remote_dir = os.path.join(
+            os.path.dirname(os.path.normpath(directory)),
+            f"converted_{dir_name}",
+        )
+
+        output_path: Optional[str] = None
+        if conv_name in cwd_entries:
+            output_path = os.path.join(active_cwd, conv_name)
+        elif conv_name in _cached_listdir(directory):
+            output_path = os.path.join(directory, conv_name)
+        elif batch_name in _cached_listdir(batch_cwd_dir):
+            output_path = os.path.join(batch_cwd_dir, batch_name)
+        elif batch_name in _cached_listdir(batch_remote_dir):
+            output_path = os.path.join(batch_remote_dir, batch_name)
+
+        results[file_path] = output_path
+    return results
+
+
 def scan_directory_entries(
     dir_path: str,
+    *,
+    on_event: Optional[ProgressCallback] = None,
 ) -> tuple[list[str], list[str], dict[str, tuple[int, int]], set[str]]:
     """List child directories, media files, stat tuples, and converted_* files."""
     dirs: list[str] = []
     files: list[str] = []
     file_stats: dict[str, tuple[int, int]] = {}
     local_converted: set[str] = set()
+
+    if on_event:
+        on_event("scandir_start", {"dir_path": dir_path})
+    t0 = time.monotonic()
 
     with os.scandir(dir_path) as it:
         for entry in it:
@@ -178,11 +245,35 @@ def scan_directory_entries(
                 elif entry.name.lower().endswith(VIDEO_EXTENSIONS):
                     files.append(entry.name)
                     try:
+                        st_t0 = time.monotonic()
                         st = entry.stat(follow_symlinks=False)
                         file_stats[entry.name] = (st.st_size, st.st_mtime_ns)
-                    except OSError:
-                        pass
+                        if on_event:
+                            on_event(
+                                "stat_done",
+                                {
+                                    "path": entry.path,
+                                    "size_bytes": st.st_size,
+                                    "elapsed_ms": round((time.monotonic() - st_t0) * 1000, 1),
+                                },
+                            )
+                    except OSError as exc:
+                        if on_event:
+                            on_event(
+                                "stat_error",
+                                {"path": entry.path, "error": str(exc)},
+                            )
 
+    if on_event:
+        on_event(
+            "scandir_done",
+            {
+                "dir_path": dir_path,
+                "dirs": len(dirs),
+                "files": len(files),
+                "elapsed_ms": round((time.monotonic() - t0) * 1000, 1),
+            },
+        )
     return sorted(dirs), sorted(files), file_stats, local_converted
 
 
@@ -191,14 +282,30 @@ def _probe_directory_once(
     *,
     force: bool = False,
     cache: Optional[ProbeCache] = None,
+    on_event: Optional[ProgressCallback] = None,
 ) -> tuple[list[str], list[MediaFile]]:
     """Scan a single directory using bulk cache lookup and probe uncached files."""
     probe_cache = cache or get_probe_cache()
-    dirs, files, file_stats, _ = scan_directory_entries(dir_path)
+    dirs, files, file_stats, _ = scan_directory_entries(dir_path, on_event=on_event)
 
     cache_hits: dict[str, MediaFile] = {}
     if not force:
+        c_t0 = time.monotonic()
         cache_hits = probe_cache.get_many(dir_path, file_stats)
+        if on_event:
+            on_event(
+                "cache_lookup_done",
+                {
+                    "dir_path": dir_path,
+                    "hits": len(cache_hits),
+                    "misses": len(files) - len(cache_hits),
+                    "cache_db": probe_cache.db_path,
+                    "elapsed_ms": round((time.monotonic() - c_t0) * 1000, 1),
+                },
+            )
+
+    uncached_total = sum(1 for fname in files if fname not in cache_hits)
+    uncached_idx = 0
 
     results: list[MediaFile] = []
     for fname in files:
@@ -206,6 +313,13 @@ def _probe_directory_once(
         if fname in cache_hits:
             results.append(cache_hits[fname])
             continue
+        uncached_idx += 1
+        if on_event:
+            on_event(
+                "probe_start",
+                {"path": full_path, "index": uncached_idx, "total": uncached_total},
+            )
+        p_t0 = time.monotonic()
         try:
             media = MediaProbe.probe_cached(full_path, force=force, cache=probe_cache)
         except Exception as exc:
@@ -217,6 +331,18 @@ def _probe_directory_once(
                 size_bytes=size_bytes,
                 probe_error=err_msg,
             )
+        if on_event:
+            on_event(
+                "probe_done",
+                {
+                    "path": full_path,
+                    "index": uncached_idx,
+                    "total": uncached_total,
+                    "elapsed_ms": round((time.monotonic() - p_t0) * 1000, 1),
+                    "error": media.probe_error,
+                    "tracks": len(media.tracks),
+                },
+            )
         results.append(media)
     return dirs, results
 
@@ -227,28 +353,43 @@ def scan_media_path(
     recursive: bool = False,
     force: bool = False,
     cache: Optional[ProbeCache] = None,
+    on_event: Optional[ProgressCallback] = None,
 ) -> list[MediaFile]:
     """Scan a file or directory (optionally recursively), surfacing probe errors."""
     abs_path = os.path.abspath(target_path)
     probe_cache = cache or get_probe_cache()
 
     if os.path.isfile(abs_path):
+        if on_event:
+            on_event("probe_start", {"path": abs_path, "index": 1, "total": 1})
+        p_t0 = time.monotonic()
         try:
-            return [MediaProbe.probe_cached(abs_path, force=force, cache=probe_cache)]
+            media = MediaProbe.probe_cached(abs_path, force=force, cache=probe_cache)
         except Exception as exc:
             try:
                 size_bytes = os.path.getsize(abs_path)
             except OSError:
                 size_bytes = 0
             err_msg = str(exc).strip() or type(exc).__name__
-            return [
-                MediaFile(
-                    path=abs_path,
-                    filename=os.path.basename(abs_path),
-                    size_bytes=size_bytes,
-                    probe_error=err_msg,
-                )
-            ]
+            media = MediaFile(
+                path=abs_path,
+                filename=os.path.basename(abs_path),
+                size_bytes=size_bytes,
+                probe_error=err_msg,
+            )
+        if on_event:
+            on_event(
+                "probe_done",
+                {
+                    "path": abs_path,
+                    "index": 1,
+                    "total": 1,
+                    "elapsed_ms": round((time.monotonic() - p_t0) * 1000, 1),
+                    "error": media.probe_error,
+                    "tracks": len(media.tracks),
+                },
+            )
+        return [media]
 
     if not os.path.isdir(abs_path):
         raise FileNotFoundError(f"Path not found: {abs_path}")
@@ -259,9 +400,11 @@ def scan_media_path(
         current = pending_dirs.pop(0)
         try:
             child_dirs, dir_media = _probe_directory_once(
-                current, force=force, cache=probe_cache
+                current, force=force, cache=probe_cache, on_event=on_event
             )
-        except OSError:
+        except OSError as exc:
+            if on_event:
+                on_event("scandir_error", {"dir_path": current, "error": str(exc)})
             continue
         items.extend(dir_media)
         if recursive:
@@ -631,9 +774,12 @@ def find_donor_candidates(
     ref_track: Optional[int] = None,
     force: bool = False,
     cache: Optional[ProbeCache] = None,
+    on_event: Optional[ProgressCallback] = None,
 ) -> list[dict[str, Any]]:
     """Find duration-matched donor candidates (±1.5%) and optionally align them."""
-    candidates = scan_media_path(search_dir, recursive=recursive, force=force, cache=cache)
+    candidates = scan_media_path(
+        search_dir, recursive=recursive, force=force, cache=cache, on_event=on_event
+    )
     donor_cache = DonorCache()
     media_by_path: dict[str, MediaFile] = {}
     for item in candidates:
