@@ -169,7 +169,7 @@ class MediaProbe:
 
         probe_cache = cache or get_probe_cache()
         if probe_cache.verify_cached_entry(media_file):
-            setattr(media_file, "_from_disk_cache", False)
+            setattr(media_file, "_from_disk_cache", False)  # noqa: B010
             return media_file
 
         return MediaProbe.probe_cached(media_file.path, force=True, cache=probe_cache)

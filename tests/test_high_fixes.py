@@ -9,7 +9,7 @@ from trackremux.core.config import AppConfig
 from trackremux.core.converter import MediaConverter
 from trackremux.core.models import MediaFile, OutputMode, Track
 from trackremux.core.preview import MediaPreview
-from trackremux.core.queue import QueueManager, QueuedTask
+from trackremux.core.queue import QueuedTask, QueueManager
 from trackremux.core.worker import QueueWorker
 from trackremux.tui.batch_progress import BatchProgressView
 from trackremux.tui.constants import KEY_ENTER, KEY_L_LOWER, KEY_SPACE

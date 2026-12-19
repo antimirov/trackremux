@@ -1,6 +1,7 @@
 import curses
 import os
-from .constants import KEY_ESC, KEY_Q_LOWER, KEY_Q_UPPER, KEY_HELP, KEY_H_LOWER, KEY_H_UPPER
+
+from .constants import KEY_ESC, KEY_H_LOWER, KEY_H_UPPER, KEY_HELP, KEY_Q_LOWER, KEY_Q_UPPER
 from .help import HelpView
 from .ui_helpers import safe_addstr
 

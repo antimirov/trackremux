@@ -9,20 +9,20 @@ from ..core.cache import get_probe_cache
 from ..core.converter import MediaConverter
 from ..core.probe import MediaProbe
 from .batch_selector import BatchSelectorView
-from .help import HelpView
 from .constants import (
     FILE_LIST_Y_OFFSET,
-    KEY_HELP,
-    KEY_H_LOWER,
-    KEY_H_UPPER,
     KEY_A_LOWER,
     KEY_A_UPPER,
     KEY_B_LOWER,
     KEY_B_UPPER,
+    KEY_CTRL_C,
     KEY_D_LOWER,
     KEY_D_UPPER,
     KEY_ENTER,
     KEY_ESC,
+    KEY_H_LOWER,
+    KEY_H_UPPER,
+    KEY_HELP,
     KEY_M_LOWER,
     KEY_M_UPPER,
     KEY_N_LOWER,
@@ -37,11 +37,11 @@ from .constants import (
     KEY_T_UPPER,
     KEY_V_LOWER,
     KEY_V_UPPER,
-    KEY_CTRL_C,
     MARGIN,
 )
 from .editor import TrackEditor
 from .formatters import format_size
+from .help import HelpView
 from .ui_helpers import clamp_modal, safe_addstr
 
 
@@ -116,21 +116,6 @@ class FileExplorer:
         last = parts[-1]
 
         # Iteratively shorten leading parts
-        shortened_parts = []
-        # We need to preserve space for the last part
-        # If last part alone is too big, we just truncate the whole thing later
-
-        current_len = len(prefix) + len(last) + len(parts) - 1  # separators
-
-        for i, part in enumerate(parts[:-1]):
-            # Try to shorten this part to 1 char
-            shortened_parts.append(part[0] if part else "")
-
-        # Reconstruct
-        # This is a naive 'shorten all' approach.
-        # Better: Shorten from left until it fits.
-
-        # Attempt to fit smartly by shrinking parts.
         candidates = list(parts[:-1])  # copy
 
         # Calculate current full length
@@ -451,14 +436,14 @@ class FileExplorer:
             elif self.sort_mode == "size":
                 files = sorted(
                     files,
-                    key=lambda f: self.metadata.get(f).size_bytes if f in self.metadata else 0,
+                    key=lambda f: self.metadata[f].size_bytes if f in self.metadata else 0,
                     reverse=rev,
                 )
             elif self.sort_mode == "tracks":
                 files = sorted(
                     files,
                     key=lambda f: (
-                        len([t for t in self.metadata.get(f).tracks if t.codec_type == "audio"])
+                        len([t for t in self.metadata[f].tracks if t.codec_type == "audio"])
                         if f in self.metadata and hasattr(self.metadata[f], "tracks")
                         else 0
                     ),
@@ -470,7 +455,7 @@ class FileExplorer:
                     key=lambda f: (
                         sum(
                             (t.bit_rate * getattr(self.metadata[f], "duration", 0)) / 8
-                            for t in self.metadata.get(f).tracks
+                            for t in self.metadata[f].tracks
                             if t.codec_type == "audio" and t.bit_rate
                         )
                         if f in self.metadata and hasattr(self.metadata[f], "tracks")

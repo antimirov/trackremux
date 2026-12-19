@@ -2,9 +2,13 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: ["**"]
   pull_request:
-    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
@@ -24,9 +28,14 @@ jobs:
       - name: Compile check
         run: uv run python -m compileall -q trackremux
 
-      - name: Lint and type check
+      - name: Lint with ruff and flake8
         run: |
+          uv run ruff check trackremux tests
           uv run flake8 trackremux tests
+
+      - name: Type check with ty and mypy
+        run: |
+          uv run ty check trackremux tests
           uv run mypy trackremux
 
       - name: Unit tests

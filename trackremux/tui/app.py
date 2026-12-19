@@ -159,10 +159,11 @@ class TrackRemuxApp:
 
             while self.current_view:
                 if self.pending_refreshes:
-                    if hasattr(self.current_view, "refresh_metadata"):
+                    refresh_fn = getattr(self.current_view, "refresh_metadata", None)
+                    if callable(refresh_fn):
                         refs = list(self.pending_refreshes)
                         self.pending_refreshes.clear()
-                        self.current_view.refresh_metadata(refs)
+                        refresh_fn(refs)
 
                 self.current_view.draw()
                 key = self.stdscr.getch()

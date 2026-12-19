@@ -1,6 +1,7 @@
 import curses
-from importlib.metadata import version, PackageNotFoundError
-from .constants import KEY_ESC, KEY_Q_LOWER, KEY_Q_UPPER, KEY_HELP, KEY_H_LOWER, KEY_H_UPPER
+from importlib.metadata import PackageNotFoundError, version
+
+from .constants import KEY_ESC, KEY_H_LOWER, KEY_H_UPPER, KEY_HELP, KEY_Q_LOWER, KEY_Q_UPPER
 
 try:
     VERSION = version("trackremux")

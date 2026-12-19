@@ -8,7 +8,7 @@ from ..core.batch import BatchDetector
 from ..core.converter import MediaConverter
 from ..core.history import copy_to_clipboard, save_command
 from ..core.models import OutputMode
-from .constants import KEY_ESC, KEY_Q_LOWER, KEY_Q_UPPER, KEY_HELP, KEY_H_LOWER, KEY_H_UPPER
+from .constants import KEY_ESC, KEY_H_LOWER, KEY_H_UPPER, KEY_HELP, KEY_Q_LOWER, KEY_Q_UPPER
 from .formatters import format_duration
 from .help import HelpView
 from .progress import atomic_finalize, resolve_batch_output_path, resolve_staging_path

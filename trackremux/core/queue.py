@@ -5,9 +5,9 @@ import os
 import tempfile
 import threading
 from contextlib import contextmanager
-from dataclasses import dataclass, field, asdict
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
-from typing import List, Dict, Any, Optional
+from typing import Any, Dict, List, Optional
 from uuid import uuid4
 
 try:
@@ -15,7 +15,7 @@ try:
 except ImportError:  # pragma: no cover
     fcntl = None  # type: ignore[assignment]
 
-from .models import MediaFile, Track, OutputMode
+from .models import MediaFile, OutputMode, Track
 
 logger = logging.getLogger(__name__)
 

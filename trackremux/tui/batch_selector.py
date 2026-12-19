@@ -1,11 +1,19 @@
 import curses
 
-from .constants import KEY_ENTER, KEY_ESC, KEY_Q_LOWER, KEY_Q_UPPER, KEY_HELP, KEY_H_LOWER, KEY_H_UPPER
-from .help import HelpView
-from .ui_helpers import safe_addstr
+from .constants import (
+    KEY_ENTER,
+    KEY_ESC,
+    KEY_H_LOWER,
+    KEY_H_UPPER,
+    KEY_HELP,
+    KEY_Q_LOWER,
+    KEY_Q_UPPER,
+)
 
 # Direct import.
 from .editor import TrackEditor
+from .help import HelpView
+from .ui_helpers import safe_addstr
 
 
 class BatchSelectorView:

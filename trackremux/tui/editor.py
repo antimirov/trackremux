@@ -2,7 +2,6 @@ import curses
 import os
 import threading
 
-
 from ..core.batch import BatchDetector
 from ..core.converter import MediaConverter
 from ..core.donor import DonorAligner
@@ -12,15 +11,16 @@ from ..core.preview import MediaPreview
 from ..core.probe import MediaProbe
 from .constants import (
     APP_TIMEOUT_MS,
-    KEY_HELP,
-    KEY_H_LOWER,
-    KEY_H_UPPER,
     KEY_A_LOWER,
     KEY_A_UPPER,
     KEY_C_LOWER,
     KEY_C_UPPER,
+    KEY_CTRL_C,
     KEY_ENTER,
     KEY_ESC,
+    KEY_H_LOWER,
+    KEY_H_UPPER,
+    KEY_HELP,
     KEY_L_LOWER,
     KEY_L_UPPER,
     KEY_M_LOWER,
@@ -40,7 +40,6 @@ from .constants import (
     SEEK_STEP_SECONDS,
     TRACK_EDITOR_INFO_HEIGHT,
     TRACK_LIST_Y_OFFSET,
-    KEY_CTRL_C,
 )
 from .formatters import format_duration, format_size
 from .help import HelpView
@@ -88,7 +87,7 @@ class TrackEditor:
         # Donor overlay state
         self.showing_donor_overlay = False     # Donor Picker list
         self.showing_donor_track_picker = False  # Second overlay: pick tracks from donor
-        self._donor_list: list[tuple[str, float]] = []  # [(path, match_pct), ...]
+        self._donor_list: list[list] = []  # [[path, match_pct, confidence, offset], ...]
         self._donor_sel = 0                     # cursor in donor list
         self._donor_scroll = 0
         self._donor_computing = False           # True while alignment is running
@@ -1257,7 +1256,8 @@ class TrackEditor:
         title = "─── Residual Output Found " + "─" * max(0, mw - 28)
         safe_addstr(self.app.stdscr, my, mx + 1, title[: max(1, mw - 2)], curses.color_pair(4) | curses.A_BOLD)
 
-        filename = os.path.basename(self.residual_file_to_delete)
+        residual_path = self.residual_file_to_delete or ""
+        filename = os.path.basename(residual_path)
         lines = [
             "  A residual output file exists from a previous save:",
             f"  > {filename}",
@@ -1280,9 +1280,10 @@ class TrackEditor:
         elif key in (ord("y"), ord("Y"), KEY_ENTER):
             # Delete residual
             try:
-                if os.path.exists(self.residual_file_to_delete):
-                    os.remove(self.residual_file_to_delete)
-            except Exception as e:
+                residual_path = self.residual_file_to_delete
+                if residual_path and os.path.exists(residual_path):
+                    os.remove(residual_path)
+            except Exception:
                 pass  # Non-fatal if we can't delete it
 
             self.showing_overwrite_warning = False
@@ -1738,8 +1739,8 @@ class TrackEditor:
                     # Pre-extract the audio envelope for our target track once
                     env_a = DonorAligner._extract_envelope(media_a.path, target_stream)
 
-                    for i, item in enumerate(self._donor_list):
-                        dpath, dpct, conf, off = self._donor_list[i]
+                    for i, _item in enumerate(self._donor_list):
+                        dpath, _dpct, conf, _off = self._donor_list[i]
                         if conf is not None:
                             self._donor_bulk_progress = (i + 1, total)
                             continue
@@ -1770,7 +1771,6 @@ class TrackEditor:
                 return
             item = self._donor_list[self._donor_sel]
             donor_path = item[0]
-            dpct = item[1]
             cached_conf = item[2]
             cached_offset = item[3]
 

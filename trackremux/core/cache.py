@@ -193,7 +193,7 @@ class ProbeCache:
                             try:
                                 full_path = os.path.join(dir_path, fname)
                                 media = deserialize_media_file(payload, full_path)
-                                setattr(media, "_from_disk_cache", True)
+                                setattr(media, "_from_disk_cache", True)  # noqa: B010
                                 hits[fname] = media
                             except Exception:
                                 continue
@@ -246,7 +246,7 @@ class ProbeCache:
                         if actual_hash != cached_hash:
                             return None
                     media = deserialize_media_file(payload, file_path)
-                    setattr(media, "_from_disk_cache", not verify_hash)
+                    setattr(media, "_from_disk_cache", not verify_hash)  # noqa: B010
                     return media
 
                 # Mtime-drift fallback: match (filename, size_bytes) and verify mini_hash
@@ -265,7 +265,7 @@ class ProbeCache:
                     return None
 
                 actual_hash = compute_mini_hash(file_path, size_bytes)
-                for old_mtime, cached_hash, payload in candidates:
+                for _old_mtime, cached_hash, payload in candidates:
                     if actual_hash == cached_hash:
                         # Refresh key with the current mtime_ns so next scan is zero-read
                         self._conn.execute(
@@ -286,7 +286,7 @@ class ProbeCache:
                         )
                         self._conn.commit()
                         media = deserialize_media_file(payload, file_path)
-                        setattr(media, "_from_disk_cache", False)
+                        setattr(media, "_from_disk_cache", False)  # noqa: B010
                         return media
             except Exception as exc:
                 logger.warning("ProbeCache.get failed for %s: %s", file_path, exc)
