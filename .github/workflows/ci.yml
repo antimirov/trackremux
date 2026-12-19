@@ -42,7 +42,9 @@ jobs:
         run: uv run python -m unittest discover -s tests -v
 
       - name: CLI smoke check
-        run: uv run trackremux --version
+        run: |
+          uv run trackremux --version
+          uv run trackremux --cli
 
       - name: Build sdist and wheel
         run: uv build
