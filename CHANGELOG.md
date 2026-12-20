@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.15.5] - 2026-12-20
+
+### Added
+- **Before/After Queue Summaries & Reordering** (`#44`): Added `summarize_remux_plan()`, `format_remux_summary_parts()`, `format_track_delta()`, and `format_compact_bytes()` in `trackremux/core/library.py`, plus `QueueManager.move_task(task_id, action, allow_prefix=...)` (`up`/`down`/`top`/`bottom`, keeping non-pending tasks anchored under `flock`). Updated `QueueView` with column-aligned `[MODE|CODEC] v: a: (langs) s: size` deltas (`COPY`/`AC3`/`EAC3`/`HD→` based on actual kept HD tracks; size column shown when width ≥ 115), fixed-width status labels, `Shift+↑`/`Shift+↓` reordering, and row-3 error/hint display. Added `trackremux queue move` and enriched `trackremux queue list` text/`--json` output, and updated `HelpView`, `README.md`, and `SKILL.md`.
+
+### Fixed
+- **Queue Worker Progress Bar Overlap** (`#44`): Positioned the `QueueView` progress bar dynamically after `Queue Worker: PROCESSING ` instead of hardcoded column `25`, preventing the `PROCESSIN` truncation.
+
 ## [0.15.4] - 2026-12-20
 
 ### Added
