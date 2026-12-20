@@ -391,3 +391,12 @@ def get_probe_cache() -> ProbeCache:
         if _DEFAULT_CACHE is None:
             _DEFAULT_CACHE = ProbeCache()
         return _DEFAULT_CACHE
+
+
+def close_default_probe_cache() -> None:
+    """Close and reset the process-wide ProbeCache singleton if initialized."""
+    global _DEFAULT_CACHE
+    with _DEFAULT_CACHE_LOCK:
+        if _DEFAULT_CACHE is not None:
+            _DEFAULT_CACHE.close()
+            _DEFAULT_CACHE = None

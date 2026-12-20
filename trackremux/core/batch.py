@@ -150,13 +150,25 @@ class BatchDetector:
         return batches
 
     @staticmethod
-    def apply_template(template_media: MediaFile, target_file: MediaFile) -> None:
+    def apply_template(
+        template_media: MediaFile,
+        target_file: MediaFile,
+        *,
+        copy_titles: bool = False,
+        copy_external: bool = True,
+    ) -> None:
         """
         Apply track selection, ordering, language edits, and external/donor tracks
         from template_media onto target_file without clobbering target stream stats tags.
         """
         tmpl_internal = [t for t in template_media.tracks if t.source_path is None]
-        tmpl_external = [t for t in template_media.tracks if t.source_path is not None and t.enabled]
+        tmpl_external = (
+            [t for t in template_media.tracks if t.source_path is not None and t.enabled]
+            if copy_external
+            else []
+        )
+        target_internal = [t for t in target_file.tracks if t.source_path is None]
+        target_existing_external = [t for t in target_file.tracks if t.source_path is not None]
 
         tmpl_by_type = {
             "video": [t for t in tmpl_internal if t.codec_type == "video"],
@@ -164,17 +176,19 @@ class BatchDetector:
             "subtitle": [t for t in tmpl_internal if t.codec_type == "subtitle"],
         }
         target_by_type = {
-            "video": [t for t in target_file.tracks if t.codec_type == "video"],
-            "audio": [t for t in target_file.tracks if t.codec_type == "audio"],
-            "subtitle": [t for t in target_file.tracks if t.codec_type == "subtitle"],
+            "video": [t for t in target_internal if t.codec_type == "video"],
+            "audio": [t for t in target_internal if t.codec_type == "audio"],
+            "subtitle": [t for t in target_internal if t.codec_type == "subtitle"],
         }
 
+        # Map each internal track to its ORIGINAL logical position (sorted by stream index),
+        # so reordering tmpl_internal actually reorders target_file.tracks to match.
         tmpl_logical_pos = {}
         for ctype, tracks in tmpl_by_type.items():
-            for i, t in enumerate(tracks):
-                tmpl_logical_pos[id(t)] = (ctype, i)
+            for orig_pos, t in enumerate(sorted(tracks, key=lambda tr: tr.index)):
+                tmpl_logical_pos[id(t)] = (ctype, orig_pos)
 
-        new_tracks = []
+        reordered = []
         used_target_ids = set()
         for tmpl in tmpl_internal:
             ctype, pos = tmpl_logical_pos[id(tmpl)]
@@ -183,19 +197,23 @@ class BatchDetector:
                 t_track = target_typed_list[pos]
                 t_track.enabled = tmpl.enabled
                 t_track.language = tmpl.language
-                new_tracks.append(t_track)
+                if copy_titles and "title" in tmpl.tags:
+                    t_track.tags = dict(t_track.tags)
+                    t_track.tags["title"] = tmpl.tags["title"]
+                reordered.append(t_track)
                 used_target_ids.add(id(t_track))
 
-        # Preserve any unmatched target tracks or fall back if layout differed
-        if len(new_tracks) == len(target_file.tracks):
-            reordered = new_tracks
-        else:
-            reordered = list(target_file.tracks)
-            for i, t_track in enumerate(reordered):
-                if i < len(tmpl_internal):
-                    tmpl = tmpl_internal[i]
-                    t_track.enabled = tmpl.enabled
-                    t_track.language = tmpl.language
+        # Preserve any unmatched internal target tracks without cross-type clobbering
+        for t_track in target_internal:
+            if id(t_track) not in used_target_ids:
+                reordered.append(t_track)
+
+        # Preserve pre-existing external tracks on target_file (unless copying template externals
+        # would duplicate the same source_path/index)
+        existing_ext_keys = {(t.source_path, t.index) for t in tmpl_external}
+        for ext_existing in target_existing_external:
+            if (ext_existing.source_path, ext_existing.index) not in existing_ext_keys:
+                reordered.append(ext_existing)
 
         for ext_tmpl in tmpl_external:
             reordered.append(copy.deepcopy(ext_tmpl))

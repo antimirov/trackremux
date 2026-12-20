@@ -19,7 +19,7 @@ import time
 from typing import Any, Optional, Sequence
 
 from .core.batch import BatchDetector
-from .core.cache import get_probe_cache
+from .core.cache import close_default_probe_cache
 from .core.config import CONFIG_PATH, AppConfig
 from .core.converter import MediaConverter
 from .core.history import save_command
@@ -217,33 +217,50 @@ def _parse_bool(raw: str) -> bool:
 
 
 def find_cleanup_targets(root: str) -> tuple[list[dict[str, Any]], int]:
-    """Find all .trackremux_trash and .trackremux_staging directories under root."""
+    """Find all .trackremux_trash and empty .trackremux_staging directories under root."""
     target_dirs: list[dict[str, Any]] = []
     total_bytes = 0
+    abs_root = os.path.abspath(root)
 
-    for dirpath, dirnames, _ in os.walk(root):
+    def _inspect_target(full: str, dir_name: str) -> None:
+        nonlocal total_bytes
+        if os.path.islink(full):
+            return
+        files_found: list[str] = []
+        size = 0
+        has_entries = False
+        for dp, subdirs, files in os.walk(full):
+            if subdirs or files:
+                has_entries = True
+            for f in files:
+                f_path = os.path.join(dp, f)
+                try:
+                    size += os.lstat(f_path).st_size
+                except OSError:
+                    pass
+                files_found.append(f)
+        # Protect active/in-progress staging directories by removing only empty ones.
+        if dir_name == STAGING_DIR and has_entries:
+            return
+        target_dirs.append({"path": full, "size": size, "files": files_found})
+        total_bytes += size
+
+    root_name = os.path.basename(os.path.normpath(abs_root))
+    if root_name in (TRASH_DIR, STAGING_DIR) and os.path.isdir(abs_root):
+        _inspect_target(abs_root, root_name)
+        return target_dirs, total_bytes
+
+    for dirpath, dirnames, _ in os.walk(abs_root):
         for d in list(dirnames):
             if d in (TRASH_DIR, STAGING_DIR):
                 full = os.path.join(dirpath, d)
-                files_found: list[str] = []
-                size = 0
-                for dp, _, files in os.walk(full):
-                    for f in files:
-                        f_path = os.path.join(dp, f)
-                        try:
-                            size += os.path.getsize(f_path)
-                        except OSError:
-                            pass
-                        files_found.append(f)
-
-                target_dirs.append({"path": full, "size": size, "files": files_found})
-                total_bytes += size
+                _inspect_target(full, d)
                 dirnames.remove(d)
     return target_dirs, total_bytes
 
 
 def run_cleanup(root: str, *, as_json: bool = False) -> int:
-    """Remove leftover trackremux trash/staging directories under root."""
+    """Remove leftover trackremux trash and empty staging directories under root."""
     target_dirs, total_bytes = find_cleanup_targets(root)
     if not target_dirs:
         if as_json:
@@ -275,8 +292,7 @@ def run_cleanup(root: str, *, as_json: bool = False) -> int:
             removed += 1
         except Exception as exc:
             error = str(exc)
-            if not as_json:
-                print(f"  Error removing {path}: {exc}")
+            print(f"  Error removing {path}: {exc}", file=sys.stderr)
         results.append(
             {
                 "path": path,
@@ -287,19 +303,34 @@ def run_cleanup(root: str, *, as_json: bool = False) -> int:
             }
         )
 
+    freed_bytes = sum(int(r["size_bytes"]) for r in results if r["removed"])
     if as_json:
         _emit_json(
             {
                 "root": root,
                 "found": len(target_dirs),
                 "removed": removed,
-                "freed_bytes": sum(int(r["size_bytes"]) for r in results if r["removed"]),
+                "freed_bytes": freed_bytes,
                 "directories": results,
             }
         )
     else:
-        print(f"\nDone. {removed}/{len(target_dirs)} directories removed ({size_mb:.1f} MB freed).")
-    return 0
+        print(
+            f"\nDone. {removed}/{len(target_dirs)} directories removed "
+            f"({freed_bytes / 1024 / 1024:.1f} MB freed)."
+        )
+    return 0 if removed == len(target_dirs) else 1
+
+
+def _resolve_config_path(raw_config: Optional[str], *, must_exist: bool) -> str:
+    if raw_config is None:
+        return CONFIG_PATH
+    if not raw_config.strip():
+        raise ValueError("--config path cannot be empty.")
+    abs_path = os.path.abspath(raw_config)
+    if must_exist and not os.path.isfile(abs_path):
+        raise FileNotFoundError(f"Config file not found: {abs_path}")
+    return abs_path
 
 
 def _build_remux_config(args: argparse.Namespace) -> Optional[AppConfig]:
@@ -319,8 +350,13 @@ def _build_remux_config(args: argparse.Namespace) -> Optional[AppConfig]:
     if not rule_flags_set:
         return None
 
-    if args.apply_profile or args.config is not None:
-        cfg = AppConfig.load(args.config)
+    if args.config is not None:
+        cfg_path = _resolve_config_path(args.config, must_exist=True)
+        cfg = AppConfig.load(cfg_path)
+        if cfg.load_error:
+            raise ValueError(f"Failed to load config: {cfg.load_error}")
+    elif args.apply_profile:
+        cfg = AppConfig.load(CONFIG_PATH)
         if cfg.load_error:
             raise ValueError(f"Failed to load config: {cfg.load_error}")
     else:
@@ -615,11 +651,17 @@ def _resolve_remux_inputs(raw_paths: list[str], batch: bool) -> list[str]:
 
 def _cmd_remux(args: argparse.Namespace) -> int:
     files = _resolve_remux_inputs(args.files, batch=args.batch)
+    if args.dry_run and args.enqueue:
+        raise ValueError("--dry-run cannot be combined with --enqueue.")
     if args.output is not None:
         if not args.output.strip():
             raise ValueError("--output path cannot be empty.")
         if len(files) > 1:
             raise ValueError("--output can only be used when remuxing a single file.")
+    if args.donor and len(files) > 1 and args.batch:
+        raise ValueError(
+            "--donor cannot be combined with multi-file --batch (align and remux each file separately)."
+        )
     if args.donor and len(files) > 1 and not args.batch:
         raise ValueError("--donor can only be used for a single file or with --batch.")
 
@@ -640,22 +682,11 @@ def _cmd_remux(args: argparse.Namespace) -> int:
 
     if args.batch and len(files) > 1:
         template_media = MediaProbe.probe_cached(files[0], force=args.force)
+        template_fp = BatchDetector.get_fingerprint(template_media)
         if args.include_external:
             template_media.tracks.extend(
                 discover_external_tracks(files[0], template_media, force=args.force)
             )
-        protected_ids: set[int] = set()
-        if args.donor:
-            imported, _, _ = import_donor_tracks(
-                template_media,
-                args.donor,
-                donor_tracks=donor_track_ids,
-                ref_track=args.donor_ref_track,
-                offset_seconds=args.donor_offset,
-                language=args.donor_lang,
-                force=args.force,
-            )
-            protected_ids = {id(t) for t in imported}
         apply_track_edits(
             template_media,
             keep=keep,
@@ -666,12 +697,28 @@ def _cmd_remux(args: argparse.Namespace) -> int:
             set_title=set_title,
             config=cfg,
             enable_external=args.enable_external,
-            protected_track_ids=protected_ids,
         )
         prepared.append(template_media)
         for path in files[1:]:
             target = MediaProbe.probe_cached(path, force=args.force)
-            BatchDetector.apply_template(template_media, target)
+            target_fp = BatchDetector.get_fingerprint(target)
+            if target_fp != template_fp:
+                raise ValueError(
+                    f"Batch fingerprint mismatch: '{files[0]}' ({template_fp}) vs "
+                    f"'{path}' ({target_fp})."
+                )
+            if args.include_external:
+                target.tracks.extend(discover_external_tracks(path, target, force=args.force))
+            BatchDetector.apply_template(
+                template_media,
+                target,
+                copy_titles=bool(set_title),
+                copy_external=False,
+            )
+            if args.enable_external:
+                for track in target.tracks:
+                    if track.source_path is not None:
+                        track.enabled = True
             prepared.append(target)
     else:
         for path in files:
@@ -706,40 +753,10 @@ def _cmd_remux(args: argparse.Namespace) -> int:
 
     results: list[dict[str, Any]] = []
     batch_dir = os.path.dirname(os.path.abspath(files[0]))
+    is_batch_multi = bool(args.batch and len(prepared) > 1)
+    enqueue_cwd = os.getcwd()
     as_json = _wants_json(args)
     failed = False
-
-    if args.enqueue:
-        qm = QueueManager()
-        for media in prepared:
-            if qm.has_pending_task(media.path):
-                results.append(
-                    {
-                        "source": media.path,
-                        "status": "skipped",
-                        "reason": "already_queued",
-                    }
-                )
-                continue
-            task = qm.add_task(media, output_mode, args.convert_audio)
-            results.append(
-                {
-                    "source": media.path,
-                    "status": "queued",
-                    "task_id": task.id,
-                    "output_mode": output_mode.value,
-                    "convert_audio": args.convert_audio,
-                }
-            )
-        if as_json:
-            _emit_json({"action": "enqueue", "tasks": results})
-        else:
-            for r in results:
-                if r["status"] == "queued":
-                    print(f"Queued {r['task_id']}: {r['source']}")
-                else:
-                    print(f"Skipped (already queued): {r['source']}")
-        return 0
 
     planned_outputs: list[tuple[MediaFile, str]] = []
     seen_outputs: dict[str, str] = {}
@@ -755,9 +772,9 @@ def _cmd_remux(args: argparse.Namespace) -> int:
                 raise ValueError(
                     f"Output path matches input '{media.path}'; use --mode overwrite to replace in place."
                 )
-        elif args.batch and len(prepared) > 1:
+        elif is_batch_multi:
             output_path = resolve_batch_output_path(
-                media, output_mode, batch_dir, create_dir=not args.dry_run
+                media, output_mode, batch_dir, create_dir=False
             )
         else:
             output_path = resolve_output_path(media, output_mode)
@@ -773,7 +790,49 @@ def _cmd_remux(args: argparse.Namespace) -> int:
         seen_outputs[norm_out] = media.path
         planned_outputs.append((media, output_path))
 
+    if args.enqueue:
+        qm = QueueManager()
+        for media, output_path in planned_outputs:
+            if qm.has_pending_task(media.path):
+                results.append(
+                    {
+                        "source": media.path,
+                        "status": "skipped",
+                        "reason": "already_queued",
+                    }
+                )
+                continue
+            task = qm.add_task(
+                media,
+                output_mode,
+                args.convert_audio,
+                output_path=os.path.abspath(args.output) if args.output is not None else None,
+                batch_dir=batch_dir if is_batch_multi else None,
+                local_cwd=enqueue_cwd if output_mode == OutputMode.LOCAL else None,
+            )
+            results.append(
+                {
+                    "source": media.path,
+                    "output": output_path,
+                    "status": "queued",
+                    "task_id": task.id,
+                    "output_mode": output_mode.value,
+                    "convert_audio": args.convert_audio,
+                }
+            )
+        if as_json:
+            _emit_json({"action": "enqueue", "tasks": results})
+        else:
+            for r in results:
+                if r["status"] == "queued":
+                    print(f"Queued {r['task_id']}: {r['source']} -> {r['output']}")
+                else:
+                    print(f"Skipped (already queued): {r['source']}")
+        return 0
+
     for media, output_path in planned_outputs:
+        if not args.dry_run and is_batch_multi and output_mode != OutputMode.OVERWRITE:
+            os.makedirs(os.path.dirname(output_path), exist_ok=True)
 
         estimated_bytes = MediaConverter.estimate_output_size(media, args.convert_audio)
         cmd = MediaConverter.build_ffmpeg_command(
@@ -881,8 +940,8 @@ def _config_to_dict(cfg: AppConfig, path: str) -> dict[str, Any]:
 
 
 def _cmd_profile(args: argparse.Namespace) -> int:
-    config_path = os.path.abspath(args.config) if args.config else CONFIG_PATH
     action = args.profile_action
+    config_path = _resolve_config_path(args.config, must_exist=action in ("show", "check"))
 
     if action == "show":
         cfg = AppConfig.load(config_path)
@@ -902,6 +961,10 @@ def _cmd_profile(args: argparse.Namespace) -> int:
 
     if action == "set":
         cfg = AppConfig.load(config_path)
+        if cfg.load_error:
+            raise ValueError(
+                f"Refusing to overwrite malformed config '{config_path}': {cfg.load_error}"
+            )
         if args.keep_langs is not None:
             cfg.keep_langs = [
                 normalize_language_code(x) for x in (_parse_csv(args.keep_langs) or [])
@@ -1337,8 +1400,13 @@ def run_cli(
     except (FileNotFoundError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
+    except Exception as exc:
+        if eff_debug:
+            raise
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
     finally:
         try:
-            get_probe_cache().close()
+            close_default_probe_cache()
         except Exception:
             pass
