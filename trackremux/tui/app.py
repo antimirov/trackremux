@@ -166,7 +166,10 @@ class TrackRemuxApp:
                     key = self.stdscr.getch()
                     if key in (ord('y'), ord('Y')):
                         # Re-queue failed tasks atomically under lock
-                        self.queue_manager.retry_failed_tasks()
+                        try:
+                            self.queue_manager.retry_failed_tasks()
+                        except OSError as e:
+                            sys.stderr.write(f"Error re-queuing failed tasks: {e}\n")
                         break
                     elif key in (ord('n'), ord('N'), 27):  # ESC or N
                         break

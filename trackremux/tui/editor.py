@@ -1208,13 +1208,19 @@ class TrackEditor:
                     continue
                 f_clone = copy.deepcopy(f)
                 BatchDetector.apply_template(template_media, f_clone)
-                qm.add_task(
-                    f_clone,
-                    self.app.settings.output_mode,
-                    self.convert_audio,
-                    batch_dir=batch_dir,
-                    local_cwd=local_cwd,
-                )
+                try:
+                    qm.add_task(
+                        f_clone,
+                        self.app.settings.output_mode,
+                        self.convert_audio,
+                        batch_dir=batch_dir,
+                        local_cwd=local_cwd,
+                    )
+                except OSError as e:
+                    self.status_message = (
+                        f" Error: could not save queue after {added_count} item(s): {e} "
+                    )
+                    return
                 added_count += 1
 
             if added_count == 0:
@@ -1227,7 +1233,11 @@ class TrackEditor:
                 self.status_message = " Error: This file is already in the queue! "
                 return
             else:
-                qm.add_task(self.media_file, self.app.settings.output_mode, self.convert_audio)
+                try:
+                    qm.add_task(self.media_file, self.app.settings.output_mode, self.convert_audio)
+                except OSError as e:
+                    self.status_message = f" Error: could not save queue: {e} "
+                    return
                 self.status_message = " Added to Queue! Processing in background. "
 
         # Auto-start worker if it's not running

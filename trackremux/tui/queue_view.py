@@ -190,7 +190,12 @@ class QueueView:
         if task.status != "pending":
             self.status_message = " Only pending tasks can be reordered. "
             return
-        moved = self.qm.move_task(task.id, direction)
+        try:
+            moved = self.qm.move_task(task.id, direction)
+        except OSError as e:
+            self.status_message = f" Error: could not save queue: {e} "
+            self._refresh_tasks(force=True)
+            return
         self._refresh_tasks(force=True)
         for new_idx, t in enumerate(self.tasks):
             if t.id == task.id:
@@ -246,11 +251,17 @@ class QueueView:
             if self.tasks:
                 task = self.tasks[self.selected_idx]
                 if task.status != "running":
-                    self.qm.remove_task(task.id)
+                    try:
+                        self.qm.remove_task(task.id)
+                    except OSError as e:
+                        self.status_message = f" Error: could not save queue: {e} "
                     self._refresh_tasks(force=True)
         elif key in (ord('c'), ord('C')):
             self.status_message = ""
-            self.qm.clear_completed()
+            try:
+                self.qm.clear_completed()
+            except OSError as e:
+                self.status_message = f" Error: could not save queue: {e} "
             self._refresh_tasks(force=True)
             self.selected_idx = 0
             self.scroll_idx = 0

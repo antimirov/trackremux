@@ -1174,7 +1174,10 @@ def _cmd_queue(args: argparse.Namespace) -> int:
         worker = QueueWorker(qm)
         processed: list[dict[str, Any]] = []
         while True:
-            pending_task = qm.get_next_pending()
+            # Explicit `queue run` claims pending tasks even if another
+            # (live) process enqueued them; the claim is atomic, so that
+            # process's worker cannot process the same task concurrently.
+            pending_task = qm.get_next_pending(claim_any_pending=True)
             if pending_task is None:
                 break
             worker._process_task(pending_task)

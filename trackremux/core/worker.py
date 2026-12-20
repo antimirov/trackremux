@@ -19,6 +19,7 @@ from .models import OutputMode
 from .queue import (
     QueuedTask,
     QueueManager,
+    QueueSaveError,
     register_active_task,
     unregister_active_task,
 )
@@ -182,17 +183,46 @@ class QueueWorker:
             join_timeout = 30.0 if self._finalizing.is_set() else 3.0
             self._thread.join(timeout=join_timeout)
 
+        # The worker may have started ffmpeg after our first terminate
+        # attempt (or been stuck elsewhere past the join timeout). Never
+        # leave a live ffmpeg behind as an orphan.
+        p = self.current_process
+        if p and p.poll() is None:
+            try:
+                p.terminate()
+            except Exception:
+                pass
+            try:
+                p.wait(timeout=1.0)
+            except Exception:
+                try:
+                    p.kill()
+                except Exception:
+                    pass
+
     def is_running(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
 
     def _run_loop(self):
         while not self._stop_event.is_set():
-            task = self.qm.get_next_pending()
-            if not task:
-                time.sleep(1.0)
-                continue
+            try:
+                task = self.qm.get_next_pending()
+                if not task:
+                    self._stop_event.wait(1.0)
+                    continue
 
-            self._process_task(task)
+                self._process_task(task)
+            except QueueSaveError as e:
+                # Queue state could not be persisted (claim or completion).
+                # Do not spin and do not silently die: back off and retry;
+                # a task left 'running' under our pid is not re-claimed by
+                # this process, so a finalized output is not re-run.
+                logger.error(f"Queue save failed in worker loop: {e}")
+                self.status_line = f"Queue save failed: {e}"
+                self._stop_event.wait(5.0)
+            except Exception as e:
+                logger.error(f"Unexpected worker loop error: {e}")
+                self._stop_event.wait(1.0)
 
     def _process_task(self, task: QueuedTask):
         self.current_task = task
@@ -247,6 +277,13 @@ class QueueWorker:
             def _on_process_started(proc):
                 self.current_process = proc
                 self.qm.set_task_ffmpeg_pid(task.id, proc.pid)
+                if self._stop_event.is_set():
+                    # stop() ran before this process existed, so its
+                    # terminate missed us; do not run on as an orphan.
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
 
             def _on_output_line(ln: str):
                 stripped = ln.strip()
@@ -346,12 +383,28 @@ class QueueWorker:
 
         except KeyboardInterrupt:
             task.status = "pending"
-            self.qm.update_task_status(task.id, "pending")
+            try:
+                self.qm.update_task_status(task.id, "pending")
+            except QueueSaveError as save_err:
+                logger.error(f"Failed to reset interrupted task {task.id} to pending: {save_err}")
+            raise
+        except QueueSaveError as save_err:
+            # A status change (possibly 'completed' after the output was
+            # already finalized) could not be persisted. Never fall through
+            # to marking the task failed, and never pretend it completed:
+            # propagate so the caller/loop surfaces it. On disk the task
+            # stays 'running' under our pid, so this process will not
+            # re-claim and re-run it over the finalized output.
+            logger.error(f"Queue save failed for task {task.id}: {save_err}")
+            self.status_line = f"Queue save failed: {save_err}"
             raise
         except Exception as e:
             logger.error(f"Task {task.id} failed: {e}")
             task.status = "failed"
-            self.qm.update_task_status(task.id, "failed", str(e))
+            try:
+                self.qm.update_task_status(task.id, "failed", str(e))
+            except QueueSaveError as save_err:
+                logger.error(f"Failed to persist failure of task {task.id}: {save_err}")
         finally:
             unregister_active_task(task.id)
             self.current_task = None
