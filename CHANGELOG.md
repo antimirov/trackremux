@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.15.0] - 2026-12-20
+
+### Added
+- **Non-Interactive CLI Mode** (`#20`, `#21`): Added headless subcommands (`scan`, `inspect`, `remux`, `batches`, `donor`, `profile`, `queue`, `cleanup`) with `--format text|json` / `--json` output backed by a zero-`curses` helper module (`trackremux/core/library.py`). Supports probe-cache-backed directory scanning with bulk `os.listdir()` converted-output detection, filtering (`all`, `dts`, `hd`), sorting (`name`, `size`, `tracks`, `all_tracks`, `audio_size`, `duration`), external track discovery, donor discovery and `ebur128` alignment/import, track selection (`--keep`, `--drop`, `--strict-keep`, `pos:N` selectors for colliding external indices), reordering, language/title edits, HD audio conditioning (`EAC3 → AC3` fallback), batch templating, `--dry-run`, and queue execution.
+- **Non-Interactive Terminal Detection** (`#20`, `#21`): Invoking `trackremux` or `trackremux <path>` without a TTY emits a warning to `stderr`, prints CLI help to `stdout`, and exits with status `2` instead of launching `curses`. Added `--cli` to show CLI help inside a TTY.
+- **Live Verbose/Debug Logging & Clean Interrupt Handling** (`#21`): Added `-v`/`--verbose` and `--debug` on all CLI subcommands (plus leading `--verbose`/`--debug` before a subcommand) writing timestamped progress, probe-cache hits/misses, and per-file `stat` timings to `stderr` so `--json` stdout stays clean. `KeyboardInterrupt` exits cleanly with status `130` (or full traceback with `--debug`).
+- **AI Agent Skill** (`#21`): Added `skills/trackremux/SKILL.md` documenting CLI workflows, selector semantics, order of operations, safety guidelines, and exit codes.
+- **All-Branch CI with `ruff` and `ty`** (`#22`, `#23`): Expanded `.github/workflows/ci.yml` to run on pushes to all branches (`**`), all pull requests, and `workflow_dispatch` with per-ref concurrency cancellation. Added `ruff` and `ty` checks alongside `flake8`, `mypy`, `compileall`, unit tests, `--version`/`--cli` smoke checks, and wheel verification.
+
+### Fixed
+- **Lint & Type Safety Cleanup** (`#22`, `#23`): Resolved pre-existing `ruff` and `ty` diagnostics across core, TUI, and test modules, including Python 3.10 `tomllib` conditional typing, `_donor_list` typing, `residual_file_to_delete` null guards, and safe `metadata` dictionary lookups.
+
 ## [0.14.3] - 2026-12-17
 
 ### Fixed
