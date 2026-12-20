@@ -10,11 +10,9 @@ from trackremux.core import history
 from trackremux.core.config import AppConfig
 from trackremux.core.models import MediaFile, OutputMode, Track
 from trackremux.core.probe import MediaProbe
-from trackremux.tui.batch_progress import BatchProgressView
 from trackremux.tui.constants import KEY_C_LOWER, KEY_ENTER, KEY_ESC
 from trackremux.tui.editor import TrackEditor
 from trackremux.tui.explorer import FileExplorer
-from trackremux.tui.progress import ProgressView
 
 
 class RecordingStdscr:
@@ -48,34 +46,6 @@ class LowFixesTests(unittest.TestCase):
 
     def tearDown(self):
         shutil.rmtree(self.tmpdir, ignore_errors=True)
-
-    # Issue #13: _copy_status rendering, scoped convert_audio, and FileExplorer / search
-    def test_progress_and_batch_render_copy_status(self):
-        scr = RecordingStdscr()
-
-        class DummyApp:
-            stdscr = scr
-            mouse_enabled = False
-
-        media = MediaFile(
-            path=os.path.join(self.tmpdir, "clip.mkv"),
-            filename="clip.mkv",
-            duration=60.0,
-            tracks=[Track(0, "ac3", "audio")],
-        )
-        with mock.patch("curses.color_pair", return_value=0), mock.patch("threading.Thread"):
-            pv = ProgressView(DummyApp(), media, back_view=None)
-            with mock.patch("trackremux.tui.progress.copy_to_clipboard", return_value=True):
-                pv.handle_input(ord("c"))
-            pv.draw()
-            self.assertTrue(any("Copied!" in ln for ln in scr.lines))
-
-            batch_group = mock.Mock(name="S01", files=[media], count=1)
-            bpv = BatchProgressView(DummyApp(), batch_group, media, back_view=None)
-            with mock.patch("trackremux.tui.batch_progress.copy_to_clipboard", return_value=True):
-                bpv.handle_input(ord("c"))
-            bpv.draw()
-            self.assertTrue(any("Copied!" in ln for ln in scr.lines))
 
     def test_convert_audio_does_not_leak_from_existing_output(self):
         scr = RecordingStdscr()

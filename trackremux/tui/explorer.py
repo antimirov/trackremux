@@ -42,6 +42,7 @@ from .constants import (
 from .editor import TrackEditor
 from .formatters import format_size
 from .help import HelpView
+from .state import load_ui_state, save_ui_state
 from .ui_helpers import clamp_modal, safe_addstr
 
 
@@ -95,8 +96,15 @@ class FileExplorer:
 
         self.selected_idx = 0
         self.scroll_idx = 0
-        self.sort_mode = "name"  # 'name', 'size', 'tracks', 'audio_size'
-        self.sort_reverse = False
+        # Restore persisted sort/filter from the previous session.
+        _ui_state = load_ui_state()
+        _saved_sort_mode = _ui_state.get("sort_mode")
+        self.sort_mode: str = (
+            _saved_sort_mode
+            if _saved_sort_mode in ("name", "size", "tracks", "audio_size")
+            else "name"
+        )
+        self.sort_reverse = bool(_ui_state.get("sort_reverse", False))
         self.probed_count = 0
         self.total_count = 0
         self.probe_error_count = 0
@@ -106,7 +114,7 @@ class FileExplorer:
         # Cache for expensive DTS>AC3 probe checks: { filename: bool }
         self.dts_badge_cache = {}
 
-        self.dts_filter = False  # [F] toggle: show only files with DTS audio
+        self.dts_filter = bool(_ui_state.get("dts_filter", False))  # [D] HD-audio filter
 
         # Track priority requests to avoid spamming the scanner queue
         self.priority_requested = set()
@@ -511,6 +519,58 @@ class FileExplorer:
                 tasks_to_prioritize, clear_priority=True, force=force
             )
 
+    def _persist_ui_state(self):
+        save_ui_state(
+            {
+                "sort_mode": self.sort_mode,
+                "sort_reverse": self.sort_reverse,
+                "dts_filter": self.dts_filter,
+            }
+        )
+
+    def _apply_directory_listing(self, dirs, files, file_stats):
+        """Adopt a fresh directory listing: new files appear, vanished ones go."""
+        with self.metadata_lock:
+            live = set(files)
+            for key in list(self.metadata.keys()):
+                base = key
+                for suffix in ("_has_converted", "_output_path"):
+                    if key.endswith(suffix):
+                        base = key[: -len(suffix)]
+                if base not in live:
+                    del self.metadata[key]
+            for f in files:
+                if f not in self.metadata:
+                    size = file_stats[f][0] if f in file_stats else 0
+                    self.metadata[f] = type(
+                        "obj",
+                        (object,),
+                        {"size_bytes": size, "probed": False, "tracks": [], "filename": f},
+                    )
+                else:
+                    self.metadata[f].probed = False
+                    if hasattr(self.metadata[f], "probe_error"):
+                        self.metadata[f].probe_error = None
+            self.probed_count = 0
+            self.probe_error_count = 0
+            self.last_probe_error = None
+        self.dirs = dirs
+        self.files = files
+        self.filenames = dirs + files
+        self.total_count = len(files)
+        total = len(dirs) + len(files)
+        self.selected_idx = min(self.selected_idx, max(0, total - 1))
+        self.scroll_idx = min(self.scroll_idx, max(0, total - 1))
+
+    def _rescan_directory(self):
+        """Re-list the directory (picking up added/removed files) and re-probe."""
+        dirs, files, file_stats, _local_converted, ok = self._scan_directory()
+        if not ok:
+            return
+        self._apply_directory_listing(dirs, files, file_stats)
+        self._submit_scan_tasks(force=True)
+        self._prioritize_visible(force=True)
+
     def _get_sorted_files(self):
         # Use cached dirs and files list to avoid repeated os.path.isdir calls
         dirs = self.dirs
@@ -570,8 +630,12 @@ class FileExplorer:
     def _get_filtered_items(self):
         items = self._get_sorted_files()
         if self.search_query:
-            q = self.search_query.lower()
-            items = [item for item in items if q in item.lower()]
+            q = unicodedata.normalize("NFC", self.search_query).casefold()
+            items = [
+                item
+                for item in items
+                if q in unicodedata.normalize("NFC", item).casefold()
+            ]
         return items
 
     def draw(self):
@@ -1094,7 +1158,9 @@ class FileExplorer:
                 self.search_query = self.search_query[:-1]
                 self.selected_idx = 0
                 self.scroll_idx = 0
-            elif 32 <= key <= 126:
+            elif key >= 32 and not 256 <= key <= 511 and chr(key).isprintable():
+                # 256-511 is the curses special-key range (arrows, mouse, ...);
+                # everything else printable is text, incl. Cyrillic/CJK.
                 self.search_query += chr(key)
                 self.selected_idx = 0
                 self.scroll_idx = 0
@@ -1134,23 +1200,8 @@ class FileExplorer:
         elif key in (KEY_M_LOWER, KEY_M_UPPER):
             self.app.toggle_mouse()
         elif key in (KEY_R_LOWER, KEY_R_UPPER):
-            # Re-scan current directory
-            with self.metadata_lock:
-                # Reset metadata to unprobed state so UI shows update
-                for f in self.files:
-                    if f in self.metadata:
-                        # Keep the object but set probed=False to avoid flicker
-                        # but we want scanning text to appear.
-                        self.metadata[f].probed = False
-                        if hasattr(self.metadata[f], "probe_error"):
-                            self.metadata[f].probe_error = None
-                self.probed_count = 0
-                self.probe_error_count = 0
-                self.last_probe_error = None
-
-            self._submit_scan_tasks(force=True)
-            # Also prioritize visible immediately
-            self._prioritize_visible(force=True)
+            # Re-list the directory (added/removed files) and re-probe.
+            threading.Thread(target=self._rescan_directory, daemon=True).start()
         elif key in (KEY_B_LOWER, KEY_B_UPPER):
             # Enter Batch Mode
             if self.batches:
@@ -1158,29 +1209,38 @@ class FileExplorer:
         elif key in (KEY_N_LOWER, KEY_N_UPPER):
             if self.sort_mode == "name":
                 self.sort_reverse = not self.sort_reverse
+                self._persist_ui_state()
             else:
                 self.sort_mode = "name"
                 self.sort_reverse = False
+            self._persist_ui_state()
         elif key in (KEY_S_LOWER, KEY_S_UPPER):
             if self.sort_mode == "size":
                 self.sort_reverse = not self.sort_reverse
+                self._persist_ui_state()
             else:
                 self.sort_mode = "size"
                 self.sort_reverse = True  # Default descending for size
+            self._persist_ui_state()
         elif key in (KEY_T_LOWER, KEY_T_UPPER):
             if self.sort_mode == "tracks":
                 self.sort_reverse = not self.sort_reverse
+                self._persist_ui_state()
             else:
                 self.sort_mode = "tracks"
                 self.sort_reverse = True
+            self._persist_ui_state()
         elif key in (KEY_A_LOWER, KEY_A_UPPER):
             if self.sort_mode == "audio_size":
                 self.sort_reverse = not self.sort_reverse
+                self._persist_ui_state()
             else:
                 self.sort_mode = "audio_size"
                 self.sort_reverse = True
+            self._persist_ui_state()
         elif key in (KEY_D_LOWER, KEY_D_UPPER):
             self.dts_filter = not self.dts_filter
+            self._persist_ui_state()
             # Reset selection so we don't point at an out-of-range index
             self.selected_idx = 0
             self.scroll_idx = 0

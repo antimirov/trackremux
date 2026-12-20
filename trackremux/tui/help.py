@@ -7,7 +7,7 @@ from .ui_helpers import safe_addstr
 try:
     VERSION = version("trackremux")
 except PackageNotFoundError:
-    VERSION = "0.15.8"
+    VERSION = "unknown"  # not installed; never guess a version number
 
 # Help content for various screens
 HELP_CONTENT = {
@@ -105,28 +105,6 @@ automatically—even if the internal ID numbers differ.
 2. Edit the tracks in the 'Template' file.
 3. Start the batch. TrackRemux handles the rest sequentially.
 """,
-    "BatchProgressView": """
-[ Batch Processing ] -- Sit back and watch.
-
-The application is now remuxing all files in your batch one by one.
-
-- PROGRESS BAR: Shows the status of the current file.
-- BATCH ETA: An estimate of when the entire season will be finished.
-- Q / ESC: Cancels the batch safely after the current file finishes.
-
-You can still use [C] to copy the ffmpeg command of the current file
-if you want to inspect what's happening under the hood.
-""",
-    "ProgressView": """
-[ Conversion ] -- Remuxing in progress.
-
-- REMUXING: This is a fast disk-IO operation. No re-encoding of video.
-- SIZE: You can see the estimated final size vs. the current progress.
-- ETA: Calculated based on processing speed.
-
-On completion, you'll see a summary of the operation and any
-automatic fallbacks that occurred during audio conditioning.
-""",
     "QueueView": """
 [ Task Queue ] -- Background remux manager.
 
@@ -161,7 +139,7 @@ Each row shows a summary like: [OVR|COPY] v:1 a:5→2 (eng,ukr) s:4→2 10.0G→
                  width ≥ 115).
 
 [ NOTES ]
-- Quitting or pausing resets the active job to PENDING and removes its
+- Quitting or stopping resets the active job to PENDING and removes its
   staging file; ffmpeg restarts that file from 0% when resumed.
 - Transient SMB/I/O failures (e.g. exit code 251 / EIO) automatically
   retry up to 2 times with short backoff before marking [FAILED].
@@ -170,9 +148,10 @@ Each row shows a summary like: [OVR|COPY] v:1 a:5→2 (eng,ukr) s:4→2 10.0G→
 - UP / DOWN:    Navigate queued jobs.
 - Shift+↑ / ↓:  Move selected pending job earlier / later in the queue.
 - PgUp / PgDn:  Scroll by page.
-- SPACE:        Pause or resume the background queue worker.
-- D:            Delete selected non-running task from queue.
-- C:            Clear completed and failed tasks.
+- SPACE:        Stop or resume the background queue worker (stopping
+                cancels ffmpeg; the file restarts from 0% on resume).
+- D:            Delete selected non-running task (asks to confirm).
+- C:            Clear completed and failed tasks (asks to confirm).
 - Q / ESC:      Return to previous screen.
 """
 }

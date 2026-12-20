@@ -121,12 +121,15 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     path = os.path.abspath(args.path)
 
     if os.path.isdir(path):
-        start_tui(path)
+        code = start_tui(path)
     elif os.path.isfile(path):
-        start_tui(path, single_file=True)
+        code = start_tui(path, single_file=True)
     else:
-        print(f"Error: Path '{path}' not found.")
-        sys.exit(1)
+        code = None
+    if code is not None:
+        sys.exit(code if isinstance(code, int) else 0)
+    print(f"Error: Path '{path}' not found.")
+    sys.exit(1)
 
 
 if __name__ == "__main__":

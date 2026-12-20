@@ -3,7 +3,15 @@ import os
 
 from ..core.library import format_remux_summary_parts, summarize_remux_plan
 from ..core.queue import QueuedTask
-from .constants import KEY_ESC, KEY_H_LOWER, KEY_H_UPPER, KEY_HELP, KEY_Q_LOWER, KEY_Q_UPPER
+from .constants import (
+    KEY_ENTER,
+    KEY_ESC,
+    KEY_H_LOWER,
+    KEY_H_UPPER,
+    KEY_HELP,
+    KEY_Q_LOWER,
+    KEY_Q_UPPER,
+)
 from .help import HelpView
 from .ui_helpers import safe_addstr
 
@@ -18,6 +26,9 @@ class QueueView:
         self.selected_idx = 0
         self.scroll_idx = 0
         self.status_message = ""
+        # Pending destructive action awaiting [Y]/[N]: ("delete", task_id, label)
+        # or ("clear", count, label). Nothing is removed until confirmed.
+        self._pending_confirm = None
         self._refresh_tasks()
 
     def _refresh_tasks(self, force: bool = False):
@@ -59,7 +70,7 @@ class QueueView:
 
         # Worker Status (place progress bar dynamically after status text so it never clips)
         if not self.worker.is_running():
-            worker_status = "PAUSED"
+            worker_status = "STOPPED"
         elif self.worker.current_task:
             worker_status = "PROCESSING"
         else:
@@ -82,7 +93,13 @@ class QueueView:
             if self.tasks and 0 <= self.selected_idx < len(self.tasks)
             else None
         )
-        if selected_err:
+        if self._pending_confirm is not None:
+            prompt = f" {self._pending_confirm[2]}  [Y] Yes  [N] No "
+            safe_addstr(
+                self.app.stdscr, 3, 1, prompt[: max(1, width - 2)],
+                curses.color_pair(3) | curses.A_BOLD,
+            )
+        elif selected_err:
             err_msg = f" Error: {selected_err} "
             if len(err_msg) > width - 2:
                 err_msg = err_msg[: max(1, width - 5)] + "..."
@@ -170,10 +187,10 @@ class QueueView:
 
         # Footer
         footer = (
-            " [Shift+↑/↓] Move | [SPACE] Pause/Resume | [D] Delete | [C] Clear | [?] Help | [Q/ESC] Back "
+            " [Shift+↑/↓] Move | [SPACE] Stop/Resume worker | [D] Delete | [C] Clear | [?] Help | [Q/ESC] Back "
         )
         if width < len(footer):
-            footer = " [S+↑/↓] Move | [SPC] Pause | [D] Del | [C] Clear | [?] | [Q] Back "
+            footer = " [S+↑/↓] Move | [SPC] Stop/Resume | [D] Del | [C] Clear | [?] | [Q] Back "
         safe_addstr(
             self.app.stdscr,
             height - 1,
@@ -203,7 +220,30 @@ class QueueView:
             self.scroll_idx = self.selected_idx - list_height + 1
         self.status_message = "" if moved else " Already at pending queue boundary. "
 
+    def _confirm_pending(self):
+        action = self._pending_confirm
+        self._pending_confirm = None
+        if action is None:
+            return
+        if action[0] == "delete":
+            self.qm.remove_task(action[1])
+            self._refresh_tasks(force=True)
+            self.status_message = " Task deleted. "
+        elif action[0] == "clear":
+            self.qm.clear_completed()
+            self._refresh_tasks(force=True)
+            self.selected_idx = 0
+            self.scroll_idx = 0
+            self.status_message = " Completed/failed tasks cleared. "
+
     def handle_input(self, key):
+        if self._pending_confirm is not None:
+            if key in (ord('y'), ord('Y'), KEY_ENTER):
+                self._confirm_pending()
+            elif key in (ord('n'), ord('N'), KEY_ESC, KEY_Q_LOWER, KEY_Q_UPPER):
+                self._pending_confirm = None
+                self.status_message = " Cancelled. "
+            return
         if key in (KEY_Q_LOWER, KEY_Q_UPPER, KEY_ESC):
             self.app.switch_view(self.back_view)
         elif key in (KEY_HELP, KEY_H_LOWER, KEY_H_UPPER):
@@ -236,21 +276,37 @@ class QueueView:
             self.selected_idx = min(len(self.tasks) - 1, self.selected_idx + list_height)
             self.scroll_idx = min(max(0, len(self.tasks) - list_height), self.scroll_idx + list_height)
         elif key == ord(' '):
-            self.status_message = ""
+            # This is a stop, not a pause: the running ffmpeg is cancelled and
+            # the file restarts from 0% when the worker resumes.
             if self.worker.is_running():
                 self.worker.stop()
+                self.status_message = (
+                    " Worker stopping — current file will restart from 0% on resume. "
+                )
             else:
                 self.worker.start()
+                self.status_message = " Worker resumed. "
         elif key in (ord('d'), ord('D')):
             self.status_message = ""
-            if self.tasks:
+            if self.tasks and 0 <= self.selected_idx < len(self.tasks):
                 task = self.tasks[self.selected_idx]
-                if task.status != "running":
-                    self.qm.remove_task(task.id)
-                    self._refresh_tasks(force=True)
+                if task.status == "running":
+                    self.status_message = " Running tasks cannot be deleted. "
+                else:
+                    fname = os.path.basename(task.media_file_dict.get("path", "task"))
+                    self._pending_confirm = (
+                        "delete",
+                        task.id,
+                        f"Delete {task.status} task '{fname}'?",
+                    )
         elif key in (ord('c'), ord('C')):
             self.status_message = ""
-            self.qm.clear_completed()
-            self._refresh_tasks(force=True)
-            self.selected_idx = 0
-            self.scroll_idx = 0
+            clearable = [t for t in self.tasks if t.status in ("completed", "failed")]
+            if not clearable:
+                self.status_message = " No completed/failed tasks to clear. "
+            else:
+                self._pending_confirm = (
+                    "clear",
+                    len(clearable),
+                    f"Clear {len(clearable)} completed/failed task(s)?",
+                )
