@@ -13,7 +13,7 @@
 
 Modern media often comes with a bloat of unnecessary tracks - commentary audio, multiple languages you don't speak, or dozens of subtitle formats. **TrackRemux** simplifies the process of removing this clutter.
 
-![TrackRemux Demo](demo.gif)
+![Track selection](docs/screenshots/02_selection.png)
 
 This not only saves significant disk space but also prevents the confusion and inconvenience of managing tracks in media players (like those on Smart TVs or mobile devices) where selecting the right audio or subtitle stream can be cumbersome or even impossible.
 
@@ -95,6 +95,15 @@ Remuxing is lossless and fast. You can see the significant size savings in your 
 -   **Python 3.10+**
 -   **FFmpeg** must be installed and accessible in your system PATH.
     -   macOS: `brew install ffmpeg`
+    -   Linux: `sudo apt install ffmpeg` (or your distro's equivalent)
+    -   Windows: `winget install Gyan.FFmpeg` (or `choco install ffmpeg`)
+-   **Windows only:** Python does not ship `curses` on Windows, so the TUI
+    needs the `windows-curses` package (the non-interactive CLI subcommands
+    work without it):
+    ```powershell
+    pip install windows-curses
+    ```
+    Run the TUI in Windows Terminal for correct Unicode/mouse handling.
 
 ## 📦 Installation & Setup
 
@@ -234,9 +243,9 @@ trackremux skill --dir /path/to/skills
 | **↑ / ↓** | Navigate queued jobs |
 | **Shift+↑ / ↓** | Move selected pending job earlier / later in the queue |
 | **PgUp / PgDn** | Scroll pages |
-| **Space** | Pause / Resume background queue worker |
-| **D** | Delete selected non-running job |
-| **C** | Clear completed and failed jobs |
+| **Space** | Stop / Resume background queue worker (stopping cancels ffmpeg; the file restarts from 0% on resume) |
+| **D** | Delete selected non-running job (asks to confirm) |
+| **C** | Clear completed and failed jobs (asks to confirm) |
 | **?** | Show Help |
 | **Esc / Q** | Back to previous screen |
 

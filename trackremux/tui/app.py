@@ -15,6 +15,7 @@ from ..core.scanner import GlobalScanner
 from .constants import APP_TIMEOUT_MS
 from .editor import TrackEditor
 from .explorer import FileExplorer
+from .state import normalize_key, write_crash_log
 from .ui_helpers import clamp_modal, safe_addstr
 
 WORKER_DEFER_TIMEOUT_SECONDS = 10.0
@@ -101,7 +102,9 @@ class TrackRemuxApp:
             with self._pending_refreshes_lock:
                 self.pending_refreshes.add(os.path.abspath(full_path))
 
-    def run(self):
+    def run(self) -> int:
+        """Run the TUI; return a process exit code (0 ok, 1 error, 130 Ctrl-C)."""
+        exit_code = 0
         try:
             # Enable mouse by default (or based on state)
             if self.mouse_enabled:
@@ -163,7 +166,7 @@ class TrackRemuxApp:
 
                 # Block for keypress
                 while True:
-                    key = self.stdscr.getch()
+                    key = normalize_key(self.stdscr.get_wch())
                     if key in (ord('y'), ord('Y')):
                         # Re-queue failed tasks atomically under lock
                         self.queue_manager.retry_failed_tasks()
@@ -177,7 +180,7 @@ class TrackRemuxApp:
                     self.current_view = TrackEditor(self, self.start_path)
                 except Exception as exc:
                     sys.stderr.write(f"Error opening '{self.start_path}': {exc}\n")
-                    return
+                    return 1
             else:
                 self.current_view = FileExplorer(self, self.start_path)
 
@@ -215,17 +218,24 @@ class TrackRemuxApp:
                         refresh_fn(refs)
 
                 self.current_view.draw()
-                key = self.stdscr.getch()
+                try:
+                    key = normalize_key(self.stdscr.get_wch())
+                except curses.error:
+                    key = -1  # get_wch raises on timeout instead of returning -1
 
                 self.current_view.handle_input(key)
         except KeyboardInterrupt:
-            # Graceful exit on Ctrl-C
-            pass
-        except Exception as e:
-            with open("trackremux_error.log", "w") as f:
-                f.write(f"Crashed at {time.ctime()}\n")
-                f.write(traceback.format_exc())
-            raise e
+            # Graceful exit on Ctrl-C, but report it as interrupted (128+SIGINT)
+            exit_code = 130
+        except Exception:
+            log_path = write_crash_log(
+                f"Crashed at {time.ctime()}\n" + traceback.format_exc()
+            )
+            if log_path:
+                sys.stderr.write(f"TrackRemux crashed; details in {log_path}\n")
+            else:
+                sys.stderr.write("TrackRemux crashed:\n" + traceback.format_exc())
+            exit_code = 1
         finally:
             curses.mousemask(0)
 
@@ -262,6 +272,7 @@ class TrackRemuxApp:
                 get_probe_cache().close()
             except Exception:
                 pass
+        return exit_code
 
     def switch_view(self, new_view):
         self.current_view = new_view
@@ -284,4 +295,4 @@ def start_tui(path, single_file=False):
     sys.stderr.write("\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l")
     sys.stderr.flush()
 
-    curses.wrapper(lambda stdscr: TrackRemuxApp(stdscr, path, single_file).run())
+    return curses.wrapper(lambda stdscr: TrackRemuxApp(stdscr, path, single_file).run())

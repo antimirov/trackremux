@@ -22,6 +22,16 @@ Import a dubbed audio track from a second file with automatic sync detection bas
 ### Asynchronous Background Queue (v0.12.0)
 Remuxing operations are now fully offloaded to a persistent background worker. Pressing `[S]ave` instantly queues the file without blocking the UI, allowing for continuous library management while processing occurs. Added a dedicated `[V] Queue` view for monitoring task status, progress, and detailed track stats. Main view automatically refreshes metadata as tasks complete.
 
+### Non-Interactive CLI & AI Agent Skill (v0.15.0)
+Headless subcommands (`scan`, `inspect`, `remux`, `batches`, `donor`,
+`profile`, `queue`, `cleanup`) with text/JSON output, `--dry-run` planning,
+non-TTY detection, and a bundled `SKILL.md` for AI agents. This covers the
+former "Headless CLI Scan & Metadata Dump" item and the planning half of
+"Dry Run / Export" (exporting `.sh` scripts remains open below).
+
+### Keyboard Shortcut Help Overlay
+Press `[?]` on any screen for a context-aware help reference.
+
 ### Graceful Active Process Shutdown (v0.13.1)
 TUI shuts down active worker threads cleanly on exit or SIGINT/Ctrl+C. Spawns and tracks active ffmpeg PIDs in the background queue, sending `SIGTERM` followed by `SIGKILL` to prevent orphan/zombie processes, and restores active tasks back to pending state seamlessly.
 
@@ -56,10 +66,6 @@ Introduced `OVERWRITE`, `REMOTE` (saves `converted_*` next to source), and `LOCA
 **Problem:** After batch processing, there's no summary of space recovered.
 **Solution:** After conversion, show a table: `Original → Converted → Saved` per file and total.
 
-### 6. Keyboard Shortcut Help Overlay
-**Problem:** New users have no way to discover all shortcuts.
-**Solution:** Press `[?]` to show a full-screen keybinding reference card.
-
 ---
 
 ## 🛠 Phase 3: Architecture & Scale
@@ -86,7 +92,7 @@ Introduced `OVERWRITE`, `REMOTE` (saves `converted_*` next to source), and `LOCA
 
 **Solution:** In the Track Editor, `[` / `]` keys adjust the selected subtitle track offset by ±100ms. Live preview shows `Offset: +300ms`. Applied at mux time: SRT → timestamp rewrite, PGS → `ffmpeg -itsoffset`.
 
-See **[memory/subtitle_sync.md](memory/subtitle_sync.md)** for implementation details.
+See **[the subtitle-sync design notes** for implementation details.
 
 ### 12. Header-Only Metadata Edits ("Instant Save")
 **Problem:** Changing a language tag or title currently requires a full remux of a 20+ GB file.
@@ -101,17 +107,12 @@ See **[memory/subtitle_sync.md](memory/subtitle_sync.md)** for implementation de
 
 **Solution:** A background scan mode (`[H]`ealth) that runs `ffmpeg -v error -i file -f null -` across selected files and reports detected bitstream errors.
 
-### 14. Headless CLI Scan & Metadata Dump
-**Feature:** Add a non-interactive CLI scan mode (e.g. `trackremux --scan <path> [--format text|json] [--recursive] [--filter hd]`) that uses the persistent probe cache and dumps library/track metadata to `stdout`.
-**Use Case:** Enables fast inspection from scripts, pipelines, and AI agents—emitting either a human-readable TUI-style text table or structured JSON (tracks, codecs, inferred languages, durations, audio sizes, and converted status) without launching `curses`.
-
 ---
 
 ## 🧊 Backlog / Ideas
 
-- **Dry Run / Export Mode**: Export a `.sh` batch script of all `ffmpeg` commands instead of running them. Run on NAS via SSH to eliminate SMB bottlenecks (see item 7 in Phase 3).
+- **Dry Run / Export Mode**: `--dry-run` planning shipped with the CLI; exporting a `.sh` batch script of all `ffmpeg` commands to run on the NAS via SSH remains open (see item 7 in Phase 3).
 - **Headless Automation**: `--headless --config profile.toml` daemon for watch-folder automation (see Phase 3 item 8).
-- **Headless CLI Scan & Metadata Dump**: Non-interactive `--scan <path> --format text|json` stdout output for scripts and AI agents (see Phase 3 item 14).
 - **Undo/Restore Original**: `--restore` flag or TUI option to swap `converted_` back to original.
 - **Multi-Language Streams**: Support for `mul` / dual-audio tracks (complex channel mapping).
 - **Color Theme Support**: User-defined color pairs via config or `--theme dark/light/solarized`.
@@ -129,7 +130,7 @@ See **[memory/subtitle_sync.md](memory/subtitle_sync.md)** for implementation de
 - [ ] **Profile Manager (`[P]`)**: Interactive configuration overlay.
 - [ ] **Donor Sync Analysis (`[D]`)**: Success state of sync analysis.
 - [ ] **Output Mode Dialog (`[S]`)**: Selection menu for Overwrite/Local/Remote.
-- [ ] **Keyboard Shortcut Help (`[?]`)**: The full-screen help reference.
+- [ ] **Keyboard Shortcut Help (`[?]`)**: The full-screen help reference (feature shipped; screenshot still wanted).
 
 ---
 

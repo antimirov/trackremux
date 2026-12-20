@@ -11,12 +11,10 @@ from trackremux.core.library import find_converted_output, find_converted_output
 from trackremux.core.models import MediaFile, OutputMode, Track
 from trackremux.core.probe import MediaProbe
 from trackremux.core.scanner import GlobalScanner
-from trackremux.tui.batch_progress import BatchProgressView
 from trackremux.tui.constants import KEY_ENTER, KEY_O_LOWER
 from trackremux.tui.editor import TrackEditor
 from trackremux.tui.explorer import FileExplorer, get_display_name
 from trackremux.tui.help import HelpView
-from trackremux.tui.progress import ProgressView
 from trackremux.tui.ui_helpers import safe_addstr
 
 
@@ -127,38 +125,6 @@ class TUIFixesTests(unittest.TestCase):
             self.assertIn("/b.mkv", queued)
         finally:
             sc.stop()
-
-    def test_progress_view_and_batch_progress_guards(self):
-        class DummyApp:
-            stdscr = _TinyStdscr(24, 80)
-            mouse_enabled = False
-
-            def switch_view(self, _v):
-                pass
-
-        pv = object.__new__(ProgressView)
-        pv.app = DummyApp()
-        pv.done = True
-        pv.success = False
-        pv.cancelled = False
-        pv.process = None
-        pv.status = "Done"
-        pv.back_view = mock.Mock()
-        pv.media_file = MediaFile(path="/a.mkv", filename="a.mkv")
-        pv.handle_input(curses.ERR)
-        self.assertTrue(pv.done)
-        pv.cancel()
-        self.assertTrue(pv.cancelled)
-
-        bpv = object.__new__(BatchProgressView)
-        bpv.total_frames = 100
-        bpv.percent = 0
-        bpv.frame_status = ""
-        bpv.logs_lock = mock.MagicMock()
-        bpv.logs = []
-        bpv._update_status("frame=150", MediaFile(path="/a.mkv", filename="a.mkv", duration=10.0))
-        self.assertEqual(bpv.percent, 99)
-        _ = OutputMode.LOCAL
 
     def test_explorer_and_editor_avoid_blocking_main_thread_io(self):
         class DummyApp:

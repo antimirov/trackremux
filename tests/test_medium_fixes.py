@@ -17,7 +17,6 @@ from trackremux.tui.batch_selector import BatchSelectorView
 from trackremux.tui.constants import KEY_P_LOWER
 from trackremux.tui.editor import TrackEditor
 from trackremux.tui.explorer import FileExplorer
-from trackremux.tui.progress import ProgressView
 from trackremux.tui.queue_view import QueueView
 from trackremux.tui.ui_helpers import clamp_modal, safe_addstr
 
@@ -118,9 +117,6 @@ class MediumFixesTests(unittest.TestCase):
 
             bs = BatchSelectorView(app, exp)
             bs.draw()
-
-            pv = ProgressView(app, media, back_view=ed)
-            pv.draw()
 
     # Issue #8: shlex.join & safe ffmpeg path normalization
     def test_history_uses_shlex_quoting_and_converter_abspath(self):

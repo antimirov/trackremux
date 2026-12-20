@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- **TUI Safety/UX & Docs Cleanup** (`#57`, `#60`): Queue `[D]`/`[C]` now ask for confirmation before deleting/clearing tasks; Space is honestly labelled Stop/Resume (stopping cancels ffmpeg and the file restarts from 0% on resume — it was never a pause); explorer sort mode/direction and HD filter persist across sessions in `$XDG_STATE_HOME/trackremux/ui_state.json` (separate from user `config.toml`); single-file open failure exits `1` and Ctrl-C exits `130` instead of `0`; crash logs go to uniquely named files in the state directory instead of overwriting `trackremux_error.log` in the CWD; `[R]`escan re-lists the directory so added/removed files appear/disappear; `/` search accepts and matches Unicode (e.g. Cyrillic) via `get_wch()` + casefold/NFC, and Enter key variants (LF/CR/`KEY_ENTER`) are normalized. Removed dead `ProgressView`/`BatchProgressView` screens (replaced by the background queue; nothing instantiated them) and their help entries/tests; help version falls back to `unknown` instead of a hardcoded version; README no longer references the missing `demo.gif`, documents Windows `windows-curses` installation, and ROADMAP reflects shipped CLI/help features.
+
 ## [0.15.8] - 2026-12-20
 
 ### Fixed

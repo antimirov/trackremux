@@ -11,7 +11,6 @@ from trackremux.core.models import MediaFile, OutputMode, Track
 from trackremux.core.preview import MediaPreview
 from trackremux.core.queue import QueuedTask, QueueManager
 from trackremux.core.worker import QueueWorker
-from trackremux.tui.batch_progress import BatchProgressView
 from trackremux.tui.constants import KEY_ENTER, KEY_L_LOWER, KEY_SPACE
 from trackremux.tui.editor import TrackEditor
 from trackremux.tui.progress import atomic_finalize
@@ -157,57 +156,6 @@ class HighFixesTests(unittest.TestCase):
         staging_dir = os.path.join(self.tmpdir, ".trackremux_staging")
         self.assertEqual(os.listdir(staging_dir) if os.path.isdir(staging_dir) else [], [])
 
-    # Issue #4: BatchProgressView nb_frames & fallback
-    def test_batch_progress_uses_nb_frames_and_fallback(self):
-        src = os.path.join(self.tmpdir, "ep01.mkv")
-        with open(src, "wb") as fh:
-            fh.write(b"ep01")
-        media = _make_hd_media(src)
-        batch_group = mock.Mock(name="Series S01", files=[media], count=1)
-
-        class DummyApp:
-            pass
-
-        with mock.patch("threading.Thread"):
-            view = BatchProgressView(
-                DummyApp(), batch_group, media, back_view=None, output_mode=OutputMode.LOCAL, convert_audio=True
-            )
-
-        attempts = []
-
-        class FakeProc:
-            def __init__(self, rc):
-                self.returncode = rc
-                self.stdout = iter(["progress=end\n"])
-
-            def poll(self):
-                return self.returncode
-
-            def wait(self, timeout=None):
-                return self.returncode
-
-        def fake_convert(mf, staging_path, convert_audio=False, codec_overrides=None):
-            attempts.append(codec_overrides[0]["codec"] if codec_overrides else None)
-            os.makedirs(os.path.dirname(staging_path), exist_ok=True)
-            with open(staging_path, "wb") as sf:
-                sf.write(b"ok")
-            return FakeProc(1 if len(attempts) == 1 else 0)
-
-        prev_cwd = os.getcwd()
-        try:
-            os.chdir(self.tmpdir)
-            with mock.patch.object(MediaConverter, "convert", side_effect=fake_convert), mock.patch(
-                "trackremux.tui.batch_progress.save_command"
-            ):
-                view._run_batch()
-        finally:
-            os.chdir(prev_cwd)
-
-        self.assertEqual(view.total_frames, 2880)
-        self.assertEqual(attempts, ["eac3", "ac3"])
-        self.assertTrue(view.success)
-
-    # Issue #5: atomic_finalize rollback + MediaPreview private temp dir
     def test_atomic_finalize_rolls_back_original_on_move_failure(self):
         final_path = os.path.join(self.tmpdir, "Movie.mkv")
         staging_dir = os.path.join(self.tmpdir, ".trackremux_staging")
