@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.15.6] - 2026-12-20
+
+### Changed
+- **Single-Source `SKILL.md` Packaging (`hatchling`)** (`#45`): Switched the build backend from `setuptools` to `hatchling>=1.27.0`, mapped `skills/trackremux/SKILL.md` into `trackremux/skill/SKILL.md` via `[tool.hatch.build.targets.wheel.force-include]` (and included it in sdists), and removed the duplicate `trackremux/skill/SKILL.md` from git. Added a source-checkout fallback in `load_skill_markdown()`, replaced the parity test with `test_single_canonical_skill_file()`, and added an isolated wheel `trackremux skill --json` check to CI.
+
 ## [0.15.5] - 2026-12-20
 
 ### Added
