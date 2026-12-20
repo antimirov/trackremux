@@ -15,7 +15,7 @@ LANGUAGES = {
     "gre": ["el", "greek", "ell", "gre"],
     "hrv": ["hr", "croatian", "scr", "hrv"],
     "hun": ["hu", "hungarian", "hun"],
-    "isl": ["is", "icelandic", "isl"],
+    "isl": ["is", "ice", "icelandic", "isl"],
     "ita": ["it", "italian", "ita"],
     "nld": ["nl", "dutch", "dut", "nld"],
     "nor": ["no", "norwegian", "nor"],
@@ -26,7 +26,7 @@ LANGUAGES = {
     "slv": ["sl", "slovenian", "slv"],
     "spa": ["es", "spanish", "spa"],
     "srp": ["sr", "serbian", "scc", "srp"],
-    "svk": ["sk", "slovak", "svk"],
+    "svk": ["sk", "slo", "slovak", "svk"],
     "swe": ["sv", "swedish", "swe"],
     "tur": ["tr", "turkish", "tur"],
     "ukr": ["uk", "ukrainian", "ukr"],
@@ -36,7 +36,7 @@ LANGUAGES = {
     "heb": ["he", "hebrew", "heb"],
     "hin": ["hi", "hindi", "hin"],
     "ind": ["id", "indonesian", "ind"],
-    "jpn": ["jp", "japanese", "jpn"],
+    "jpn": ["ja", "jp", "japanese", "jpn"],
     "kor": ["ko", "korean", "kor"],
     "may": ["ms", "malay", "msa", "may"],
     "tha": ["th", "thai", "tha"],
@@ -61,15 +61,15 @@ for code, aliases in LANGUAGES.items():
 def guess_language_from_filename(filename: str) -> str | None:
     """
     Attempts to guess language from filename parts (e.g. 'movie.eng.mkv' -> 'eng').
+    Scans tokens right-to-left (suffix-first) and skips 'und'.
     """
-    # Normalize
-    normalized = filename.lower().replace("-", ".").replace("_", ".")
-    parts = normalized.split(".")
+    normalized = re.sub(r"[\s_\-\[\]\(\)]+", ".", filename.lower())
+    parts = [p for p in normalized.split(".") if p]
 
-    # Check each part
-    for part in parts:
-        if part in LANGUAGE_MAP:
-            return LANGUAGE_MAP[part]
+    for part in reversed(parts):
+        code = LANGUAGE_MAP.get(part)
+        if code and code != "und":
+            return code
 
     return None
 

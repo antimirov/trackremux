@@ -114,6 +114,7 @@ class ProbeCache:
         with self._lock:
             last_err: Optional[Exception] = None
             for attempt in range(5):
+                conn: Optional[sqlite3.Connection] = None
                 try:
                     conn = self._connect()
                     conn.execute("PRAGMA journal_mode=WAL;")
@@ -142,9 +143,19 @@ class ProbeCache:
                     self._conn = conn
                     return
                 except sqlite3.OperationalError as exc:
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
                     last_err = exc
                     time.sleep(0.05 * (attempt + 1))
                 except Exception as exc:
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
                     last_err = exc
                     break
             if last_err is not None:
@@ -226,6 +237,8 @@ class ProbeCache:
 
         filename = os.path.basename(file_path)
 
+        row = None
+        candidates = []
         with self._lock:
             if self._conn is None:
                 return None
@@ -238,58 +251,70 @@ class ProbeCache:
                     """,
                     (filename, size_bytes, mtime_ns, PROBE_CACHE_VERSION),
                 ).fetchone()
-
-                if row is not None:
-                    cached_hash, payload = row
-                    if verify_hash:
-                        actual_hash = compute_mini_hash(file_path, size_bytes)
-                        if actual_hash != cached_hash:
-                            return None
-                    media = deserialize_media_file(payload, file_path)
-                    setattr(media, "_from_disk_cache", not verify_hash)  # noqa: B010
-                    return media
-
-                # Mtime-drift fallback: match (filename, size_bytes) and verify mini_hash
-                candidates = self._conn.execute(
-                    """
-                    SELECT mtime_ns, mini_hash, payload
-                    FROM probe_cache
-                    WHERE filename = ? AND size_bytes = ? AND probe_version = ?
-                    ORDER BY updated_at DESC
-                    LIMIT 5
-                    """,
-                    (filename, size_bytes, PROBE_CACHE_VERSION),
-                ).fetchall()
-
-                if not candidates:
-                    return None
-
-                actual_hash = compute_mini_hash(file_path, size_bytes)
-                for _old_mtime, cached_hash, payload in candidates:
-                    if actual_hash == cached_hash:
-                        # Refresh key with the current mtime_ns so next scan is zero-read
-                        self._conn.execute(
-                            """
-                            INSERT OR REPLACE INTO probe_cache
-                            (filename, size_bytes, mtime_ns, mini_hash, probe_version, payload, updated_at)
-                            VALUES (?, ?, ?, ?, ?, ?, ?)
-                            """,
-                            (
-                                filename,
-                                size_bytes,
-                                mtime_ns,
-                                cached_hash,
-                                PROBE_CACHE_VERSION,
-                                payload,
-                                time.time(),
-                            ),
-                        )
-                        self._conn.commit()
-                        media = deserialize_media_file(payload, file_path)
-                        setattr(media, "_from_disk_cache", False)  # noqa: B010
-                        return media
+                if row is None:
+                    candidates = self._conn.execute(
+                        """
+                        SELECT mtime_ns, mini_hash, payload
+                        FROM probe_cache
+                        WHERE filename = ? AND size_bytes = ? AND probe_version = ?
+                        ORDER BY updated_at DESC
+                        LIMIT 5
+                        """,
+                        (filename, size_bytes, PROBE_CACHE_VERSION),
+                    ).fetchall()
             except Exception as exc:
                 logger.warning("ProbeCache.get failed for %s: %s", file_path, exc)
+                return None
+
+        if row is not None:
+            cached_hash, payload = row
+            if verify_hash:
+                try:
+                    actual_hash = compute_mini_hash(file_path, size_bytes)
+                except OSError:
+                    return None
+                if actual_hash != cached_hash:
+                    return None
+            media = deserialize_media_file(payload, file_path)
+            setattr(media, "_from_disk_cache", not verify_hash)  # noqa: B010
+            return media
+
+        if not candidates:
+            return None
+
+        # Compute mini_hash outside self._lock so slow SMB reads never block other threads
+        try:
+            actual_hash = compute_mini_hash(file_path, size_bytes)
+        except OSError:
+            return None
+
+        for _old_mtime, cached_hash, payload in candidates:
+            if actual_hash == cached_hash:
+                with self._lock:
+                    if self._conn is not None:
+                        try:
+                            self._conn.execute(
+                                """
+                                INSERT OR REPLACE INTO probe_cache
+                                (filename, size_bytes, mtime_ns, mini_hash, probe_version, payload, updated_at)
+                                VALUES (?, ?, ?, ?, ?, ?, ?)
+                                """,
+                                (
+                                    filename,
+                                    size_bytes,
+                                    mtime_ns,
+                                    cached_hash,
+                                    PROBE_CACHE_VERSION,
+                                    payload,
+                                    time.time(),
+                                ),
+                            )
+                            self._conn.commit()
+                        except Exception as exc:
+                            logger.warning("ProbeCache refresh failed for %s: %s", file_path, exc)
+                media = deserialize_media_file(payload, file_path)
+                setattr(media, "_from_disk_cache", False)  # noqa: B010
+                return media
 
         return None
 
@@ -356,7 +381,7 @@ class ProbeCache:
         filename = os.path.basename(file_path)
         with self._lock:
             if self._conn is None:
-                return True
+                return False
             try:
                 row = self._conn.execute(
                     """
@@ -367,7 +392,7 @@ class ProbeCache:
                     (filename, size_bytes, mtime_ns, PROBE_CACHE_VERSION),
                 ).fetchone()
             except Exception:
-                return True
+                return False
 
         if row is None:
             return False
