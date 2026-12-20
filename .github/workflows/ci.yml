@@ -50,4 +50,6 @@ jobs:
         run: uv build
 
       - name: Verify built wheel
-        run: uv run --no-project --isolated --with dist/*.whl trackremux --version
+        run: |
+          uv run --no-project --isolated --with dist/*.whl trackremux --version
+          uv run --no-project --isolated --with dist/*.whl trackremux skill --json | grep -q '"name": "trackremux"'
