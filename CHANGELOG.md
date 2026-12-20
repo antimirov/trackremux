@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [0.15.7] - 2026-12-20
 
 ### Changed
 - **In-App Help Legends (`QueueView` & `TrackEditor`)**: Documented output mode tags (`OVR`, `REM`, `LOC`), audio actions (`COPY`, `AC3`, `EAC3`, `HD→`), track/size delta format (`v`/`a`/`s` `before→after`, `(langs)`, estimated size), status badges, `[PID:...]` ownership, and restart behavior (no mid-file `ffmpeg` resume) in `trackremux/tui/help.py`.
