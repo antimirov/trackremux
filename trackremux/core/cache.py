@@ -2,8 +2,12 @@
 Persistent, multi-process-safe probe cache backed by local SQLite (WAL mode).
 
 Lookup uses mount-agnostic file identity:
-  - Fast path (zero file reads): (filename, size_bytes, mtime_ns)
-  - Verification & mtime-drift fallback: blake2b mini-hash of first 64 KB + last 64 KB
+  - Fast path (zero file reads): (filename, size_bytes, mtime_ns) AND the
+    stored (device, inode) still matches the file on disk.
+  - Otherwise (replaced file, different mount, legacy row without identity):
+    the blake2b mini-hash of first 64 KB + last 64 KB must match before the
+    cached layout is trusted; a mismatch evicts the row. This stops a file
+    replaced with the same size/mtime from inheriting the old track layout.
 """
 
 from __future__ import annotations
@@ -110,9 +114,26 @@ class ProbeCache:
         conn.execute("PRAGMA busy_timeout=10000;")
         return conn
 
+    def _quarantine_corrupt_db(self) -> bool:
+        """Move a corrupt cache DB (and WAL sidecars) aside so it can rebuild."""
+        moved = False
+        stamp = time.strftime("%Y%m%d%H%M%S")
+        for suffix in ("", "-wal", "-shm"):
+            src = self.db_path + suffix
+            if os.path.exists(src):
+                try:
+                    os.replace(src, f"{src}.corrupt-{stamp}")
+                    moved = True
+                except OSError:
+                    pass
+        if moved:
+            logger.warning("Probe cache at %s was corrupt; moved aside and rebuilding", self.db_path)
+        return moved
+
     def _init_db(self) -> None:
         with self._lock:
             last_err: Optional[Exception] = None
+            rebuilt = False
             for attempt in range(5):
                 conn: Optional[sqlite3.Connection] = None
                 try:
@@ -129,10 +150,19 @@ class ProbeCache:
                             probe_version INTEGER NOT NULL,
                             payload TEXT NOT NULL,
                             updated_at REAL NOT NULL,
+                            device INTEGER,
+                            inode INTEGER,
                             PRIMARY KEY (filename, size_bytes, mtime_ns)
                         )
                         """
                     )
+                    # Backward-compatible migration: identity columns added
+                    # after v1 shipped; legacy rows keep NULL and are
+                    # hash-verified (then backfilled) on first lookup.
+                    cols = {row[1] for row in conn.execute("PRAGMA table_info(probe_cache)")}
+                    for col in ("device", "inode"):
+                        if col not in cols:
+                            conn.execute(f"ALTER TABLE probe_cache ADD COLUMN {col} INTEGER")
                     conn.execute(
                         """
                         CREATE INDEX IF NOT EXISTS idx_probe_cache_name_size
@@ -151,14 +181,24 @@ class ProbeCache:
                     conn.commit()
                     self._conn = conn
                     return
-                except sqlite3.OperationalError as exc:
+                except sqlite3.DatabaseError as exc:
+                    # Corrupt/non-database file: quarantine and rebuild once
+                    # instead of leaving the cache permanently disabled.
                     if conn is not None:
                         try:
                             conn.close()
                         except Exception:
                             pass
                     last_err = exc
-                    time.sleep(0.05 * (attempt + 1))
+                    msg = str(exc).lower()
+                    corrupt = any(s in msg for s in ("not a database", "malformed", "corrupt"))
+                    if not corrupt:
+                        # e.g. database is locked: transient, retry.
+                        time.sleep(0.05 * (attempt + 1))
+                        continue
+                    if rebuilt or not self._quarantine_corrupt_db():
+                        break
+                    rebuilt = True
                 except Exception as exc:
                     if conn is not None:
                         try:
@@ -179,12 +219,46 @@ class ProbeCache:
                     pass
                 self._conn = None
 
+    def _evict(self, filename: str, size_bytes: int, mtime_ns: int) -> None:
+        with self._lock:
+            if self._conn is None:
+                return
+            try:
+                self._conn.execute(
+                    "DELETE FROM probe_cache WHERE filename=? AND size_bytes=? AND mtime_ns=?",
+                    (filename, size_bytes, mtime_ns),
+                )
+                self._conn.commit()
+            except Exception:
+                pass
+
+    def _backfill_identity(self, filename, size_bytes, mtime_ns, device, inode) -> None:
+        if device is None or inode is None:
+            return
+        with self._lock:
+            if self._conn is None:
+                return
+            try:
+                self._conn.execute(
+                    "UPDATE probe_cache SET device=?, inode=? "
+                    "WHERE filename=? AND size_bytes=? AND mtime_ns=?",
+                    (device, inode, filename, size_bytes, mtime_ns),
+                )
+                self._conn.commit()
+            except Exception:
+                pass
+
     def get_many(
-        self, dir_path: str, file_stats: Dict[str, Tuple[int, int]]
+        self, dir_path: str, file_stats: Dict[str, Tuple[int, ...]]
     ) -> Dict[str, MediaFile]:
         """
-        Batch-lookup cached MediaFile objects using (filename, size_bytes, mtime_ns).
-        Performs zero reads on target media files.
+        Batch-lookup cached MediaFile objects.
+
+        file_stats values are (size_bytes, mtime_ns) or, preferably,
+        (size_bytes, mtime_ns, device, inode). A hit is served with zero file
+        reads only when the stored (device, inode) matches; otherwise the
+        head/tail mini-hash must match (replaced file / other mount / legacy
+        row), and a mismatch evicts the stale row.
         """
         if not file_stats:
             return {}
@@ -192,34 +266,58 @@ class ProbeCache:
         with self._lock:
             if self._conn is None:
                 return {}
-
-            hits: Dict[str, MediaFile] = {}
+            rows = []
             filenames = list(file_stats.keys())
-            chunk_size = 400
-
             try:
-                for i in range(0, len(filenames), chunk_size):
-                    chunk = filenames[i : i + chunk_size]
+                for i in range(0, len(filenames), 400):
+                    chunk = filenames[i : i + 400]
                     placeholders = ",".join("?" for _ in chunk)
-                    sql = (
-                        f"SELECT filename, size_bytes, mtime_ns, payload "
-                        f"FROM probe_cache "
-                        f"WHERE probe_version = ? AND filename IN ({placeholders})"
+                    rows.extend(
+                        self._conn.execute(
+                            f"SELECT filename, size_bytes, mtime_ns, mini_hash, payload, device, inode "
+                            f"FROM probe_cache "
+                            f"WHERE probe_version = ? AND filename IN ({placeholders})",
+                            [PROBE_CACHE_VERSION, *chunk],
+                        ).fetchall()
                     )
-                    rows = self._conn.execute(sql, [PROBE_CACHE_VERSION, *chunk]).fetchall()
-                    for fname, sz, mtime, payload in rows:
-                        expected = file_stats.get(fname)
-                        if expected == (sz, mtime):
-                            try:
-                                full_path = os.path.join(dir_path, fname)
-                                media = deserialize_media_file(payload, full_path)
-                                setattr(media, "_from_disk_cache", True)  # noqa: B010
-                                hits[fname] = media
-                            except Exception:
-                                continue
             except Exception as exc:
                 logger.warning("ProbeCache.get_many failed: %s", exc)
-            return hits
+                return {}
+
+        hits: Dict[str, MediaFile] = {}
+        for fname, sz, mtime, mini_hash, payload, dev, ino in rows:
+            expected = file_stats.get(fname)
+            if not expected or tuple(expected[:2]) != (sz, mtime):
+                continue
+            exp_dev = expected[2] if len(expected) > 2 else None
+            exp_ino = expected[3] if len(expected) > 3 else None
+            identity_match = (
+                dev is not None and ino is not None
+                and exp_dev is not None and exp_ino is not None
+                and (dev, ino) == (exp_dev, exp_ino)
+            )
+            full_path = os.path.join(dir_path, fname)
+            verified = identity_match
+            if not identity_match:
+                # Hash outside the lock: slow SMB reads must not block others.
+                try:
+                    verified = compute_mini_hash(full_path, sz) == mini_hash
+                except OSError:
+                    verified = False
+                if not verified:
+                    self._evict(fname, sz, mtime)
+                    continue
+                self._backfill_identity(fname, sz, mtime, exp_dev, exp_ino)
+            try:
+                media = deserialize_media_file(payload, full_path)
+            except Exception:
+                self._evict(fname, sz, mtime)
+                continue
+            # Only identity-matched hits still need ensure_verified() before
+            # destructive use; hash-verified hits are already checked.
+            setattr(media, "_from_disk_cache", identity_match)  # noqa: B010
+            hits[fname] = media
+        return hits
 
     def get(
         self,
@@ -231,18 +329,26 @@ class ProbeCache:
         """
         Look up a single file in the cache.
 
-        1. Fast exact match on (filename, size_bytes, mtime_ns).
-           If verify_hash=True, also validates mini_hash against disk.
+        1. Exact match on (filename, size_bytes, mtime_ns). Served unverified
+           only when the stored (device, inode) matches the file on disk;
+           a replaced file, a different mount, or a legacy row without
+           identity must pass the head/tail mini-hash check, and a mismatch
+           evicts the row. verify_hash=True always checks the mini-hash
+           (catches in-place edits preserving size/mtime/inode).
         2. Fallback match on (filename, size_bytes) + mini_hash to survive
            mtime drift (e.g. file copied without preserving timestamps).
         """
+        device = inode = None
         try:
-            if size_bytes is None or mtime_ns is None:
-                st = os.stat(file_path)
+            st = os.stat(file_path)
+            device, inode = st.st_dev, st.st_ino
+            if size_bytes is None:
                 size_bytes = st.st_size
+            if mtime_ns is None:
                 mtime_ns = st.st_mtime_ns
         except OSError:
-            return None
+            if size_bytes is None or mtime_ns is None:
+                return None
 
         filename = os.path.basename(file_path)
 
@@ -254,7 +360,7 @@ class ProbeCache:
             try:
                 row = self._conn.execute(
                     """
-                    SELECT mini_hash, payload
+                    SELECT mini_hash, payload, device, inode
                     FROM probe_cache
                     WHERE filename = ? AND size_bytes = ? AND mtime_ns = ? AND probe_version = ?
                     """,
@@ -276,16 +382,31 @@ class ProbeCache:
                 return None
 
         if row is not None:
-            cached_hash, payload = row
-            if verify_hash:
+            cached_hash, payload, dev, ino = row
+            identity_match = (
+                dev is not None and ino is not None
+                and device is not None and inode is not None
+                and (dev, ino) == (device, inode)
+            )
+            if verify_hash or not identity_match:
                 try:
                     actual_hash = compute_mini_hash(file_path, size_bytes)
                 except OSError:
                     return None
                 if actual_hash != cached_hash:
+                    # Same name/size/mtime, different content: stale row.
+                    self._evict(filename, size_bytes, mtime_ns)
                     return None
-            media = deserialize_media_file(payload, file_path)
-            setattr(media, "_from_disk_cache", not verify_hash)  # noqa: B010
+                self._backfill_identity(filename, size_bytes, mtime_ns, device, inode)
+                verified = True
+            else:
+                verified = False
+            try:
+                media = deserialize_media_file(payload, file_path)
+            except Exception:
+                self._evict(filename, size_bytes, mtime_ns)
+                return None
+            setattr(media, "_from_disk_cache", not verified)  # noqa: B010
             return media
 
         if not candidates:
@@ -305,8 +426,8 @@ class ProbeCache:
                             self._conn.execute(
                                 """
                                 INSERT OR REPLACE INTO probe_cache
-                                (filename, size_bytes, mtime_ns, mini_hash, probe_version, payload, updated_at)
-                                VALUES (?, ?, ?, ?, ?, ?, ?)
+                                (filename, size_bytes, mtime_ns, mini_hash, probe_version, payload, updated_at, device, inode)
+                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                                 """,
                                 (
                                     filename,
@@ -316,12 +437,17 @@ class ProbeCache:
                                     PROBE_CACHE_VERSION,
                                     payload,
                                     time.time(),
+                                    device,
+                                    inode,
                                 ),
                             )
                             self._conn.commit()
                         except Exception as exc:
                             logger.warning("ProbeCache refresh failed for %s: %s", file_path, exc)
-                media = deserialize_media_file(payload, file_path)
+                try:
+                    media = deserialize_media_file(payload, file_path)
+                except Exception:
+                    return None
                 setattr(media, "_from_disk_cache", False)  # noqa: B010
                 return media
 
@@ -336,15 +462,19 @@ class ProbeCache:
         mini_hash: Optional[str] = None,
     ) -> None:
         """Persist a probed MediaFile entry into the SQLite cache."""
+        device = inode = None
         try:
-            if size_bytes is None or mtime_ns is None:
-                st = os.stat(file_path)
+            st = os.stat(file_path)
+            device, inode = st.st_dev, st.st_ino
+            if size_bytes is None:
                 size_bytes = st.st_size
+            if mtime_ns is None:
                 mtime_ns = st.st_mtime_ns
             if mini_hash is None:
                 mini_hash = compute_mini_hash(file_path, size_bytes)
         except OSError:
-            return
+            if size_bytes is None or mtime_ns is None or mini_hash is None:
+                return
 
         filename = os.path.basename(file_path)
         payload = serialize_media_file(media_file)
@@ -357,8 +487,8 @@ class ProbeCache:
                 self._conn.execute(
                     """
                     INSERT OR REPLACE INTO probe_cache
-                    (filename, size_bytes, mtime_ns, mini_hash, probe_version, payload, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    (filename, size_bytes, mtime_ns, mini_hash, probe_version, payload, updated_at, device, inode)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         filename,
@@ -368,6 +498,8 @@ class ProbeCache:
                         PROBE_CACHE_VERSION,
                         payload,
                         now,
+                        device,
+                        inode,
                     ),
                 )
                 self._conn.commit()
@@ -415,8 +547,14 @@ class ProbeCache:
 
     def get_dir_snapshot(
         self, dir_path: str
-    ) -> Optional[Tuple[list[str], list[str], Dict[str, Tuple[int, int]], set[str]]]:
-        """Return cached (dirs, files, file_stats, local_converted) for dir_path from local SQLite."""
+    ) -> Optional[Tuple[list[str], list[str], Dict[str, Tuple[int, ...]], set[str]]]:
+        """Return cached (dirs, files, file_stats, local_converted) for dir_path.
+
+        Snapshots record the directory's (device, inode); if the path now
+        resolves to a different directory (remounted/replaced volume) the
+        snapshot is rejected. Legacy snapshots without identity are accepted,
+        but their entries are hash-verified by get_many.
+        """
         norm_dir = os.path.normpath(os.path.abspath(dir_path))
         with self._lock:
             if self._conn is None:
@@ -439,12 +577,20 @@ class ProbeCache:
                 return None
             dirs = [str(d) for d in raw.get("dirs", [])]
             files = [str(f) for f in raw.get("files", [])]
+            snap_dev, snap_ino = raw.get("device"), raw.get("inode")
+            if snap_dev is not None and snap_ino is not None:
+                try:
+                    st = os.stat(norm_dir)
+                except OSError:
+                    return None
+                if (st.st_dev, st.st_ino) != (snap_dev, snap_ino):
+                    return None
             raw_stats = raw.get("file_stats", {})
-            file_stats: Dict[str, Tuple[int, int]] = {}
+            file_stats: Dict[str, Tuple[int, ...]] = {}
             if isinstance(raw_stats, dict):
                 for fname, pair in raw_stats.items():
-                    if isinstance(pair, (list, tuple)) and len(pair) == 2:
-                        file_stats[str(fname)] = (int(pair[0]), int(pair[1]))
+                    if isinstance(pair, (list, tuple)) and len(pair) in (2, 4):
+                        file_stats[str(fname)] = tuple(int(x) for x in pair)
             local_converted = {str(c) for c in raw.get("local_converted", [])}
             return dirs, files, file_stats, local_converted
         except Exception as exc:
@@ -456,16 +602,25 @@ class ProbeCache:
         dir_path: str,
         dirs: list[str],
         files: list[str],
-        file_stats: Dict[str, Tuple[int, int]],
+        file_stats: Dict[str, Tuple[int, ...]],
         local_converted: set[str],
     ) -> None:
         """Persist a lightweight local directory listing snapshot for instant SMB startup."""
         norm_dir = os.path.normpath(os.path.abspath(dir_path))
+        device: Optional[int] = None
+        inode: Optional[int] = None
+        try:
+            st = os.stat(norm_dir)
+            device, inode = st.st_dev, st.st_ino
+        except OSError:
+            pass
         payload = json.dumps(
             {
                 "dirs": dirs,
                 "files": files,
-                "file_stats": {k: [v[0], v[1]] for k, v in file_stats.items()},
+                "device": device,
+                "inode": inode,
+                "file_stats": {k: list(v) for k, v in file_stats.items()},
                 "local_converted": sorted(local_converted),
             },
             separators=(",", ":"),

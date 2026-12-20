@@ -460,8 +460,8 @@ class FileExplorer:
                                 f"Scanning directory... ({len(dirs)} dirs, {len(files)} videos)"
                             )
                             try:
-                                st = entry.stat(follow_symlinks=False)
-                                file_stats[entry.name] = (st.st_size, st.st_mtime_ns)
+                                st = entry.stat(follow_symlinks=True)
+                                file_stats[entry.name] = (st.st_size, st.st_mtime_ns, st.st_dev, st.st_ino)
                             except OSError:
                                 pass
 
