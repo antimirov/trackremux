@@ -1,6 +1,8 @@
 import curses
 import os
+import re
 import threading
+from typing import Optional
 
 from ..core.batch import BatchDetector
 from ..core.converter import MediaConverter
@@ -46,13 +48,59 @@ from .help import HelpView
 from .progress import resolve_output_path
 from .ui_helpers import clamp_modal, safe_addstr
 
+_EXTERNAL_TRACK_DIR_TOKENS = {
+    "sub",
+    "subs",
+    "subtitle",
+    "subtitles",
+    "audio",
+    "sound",
+    "track",
+    "tracks",
+    "dub",
+    "dubs",
+    "forced",
+    "sdh",
+    "commentary",
+    "eng",
+    "english",
+    "rus",
+    "russian",
+    "ukr",
+    "ukrainian",
+    "jpn",
+    "japanese",
+    "fre",
+    "fra",
+    "french",
+    "ger",
+    "deu",
+    "german",
+    "spa",
+    "spanish",
+    "ita",
+    "italian",
+    "por",
+    "portuguese",
+    "pol",
+    "polish",
+    "kor",
+    "korean",
+    "chi",
+    "zho",
+    "chinese",
+}
+
 
 class TrackEditor:
     def __init__(self, app, file_path_or_media, back_view=None, batch_group=None):
         self.app = app
+        self._needs_verify = False
         if hasattr(file_path_or_media, "path"):  # It's a MediaFile
-            self.media_file = MediaProbe.ensure_verified(file_path_or_media)
+            # Verify mini-hash off the UI thread in _background_init so slow SMB mounts never freeze draw/input
+            self.media_file = file_path_or_media
             self.file_path = self.media_file.path
+            self._needs_verify = True
         else:
             self.file_path = file_path_or_media
             self.media_file = MediaProbe.probe_cached(file_path_or_media, verify_hash=True)
@@ -113,22 +161,19 @@ class TrackEditor:
             f"{base_name}.mkv",
         )
 
+        self._source_dir = source_dir
+        self._output_candidates = (local_out, remote_out, batch_local, batch_remote)
         self.output_name = local_out
-        if os.path.exists(local_out):
-            self.output_name = local_out
-        elif os.path.exists(remote_out):
-            self.output_name = remote_out
-        elif os.path.exists(batch_local):
-            self.output_name = batch_local
-        elif os.path.exists(batch_remote):
-            self.output_name = batch_remote
+        self._detected_existing_output: Optional[str] = None
+        self._fs_writable: Optional[bool] = None
 
         # Protect media_file.tracks between _background_init thread and main UI thread
         self._tracks_lock = threading.RLock()
         self._user_modified = False
         self._preview_gen = 0
+        self._output_status_gen = 0
         self._cached_output_mode = None
-        self._cached_output_size_mb = None
+        self._cached_output_size_mb: Optional[float] = None
         self.convert_audio = self.app.settings.convert_audio
 
         # Check profile match for [A] hint (computed once on open)
@@ -214,11 +259,43 @@ class TrackEditor:
         return fname
 
     def _background_init(self):
-        """Runs slow init tasks (external track scan + existing output recognition) in background."""
+        """Runs slow init tasks (verify hash, writability, output lookup, external scan) off the UI thread."""
+        try:
+            self._fs_writable = os.access(self._source_dir, os.W_OK)
+        except OSError:
+            self._fs_writable = None
+
+        if self._needs_verify:
+            try:
+                verified = MediaProbe.ensure_verified(self.media_file)
+                if verified is not self.media_file:
+                    with self._tracks_lock:
+                        if not self._user_modified:
+                            self.media_file = verified
+                            self._profile_candidates = self.app.config.matches(self.media_file)
+                            self.initial_state = self._snapshot_track_state()
+            except Exception as exc:
+                self.status_message = f" ⚠ Verification failed: {exc} "
+
+        existing_output = None
+        for cand in self._output_candidates:
+            try:
+                if os.path.exists(cand):
+                    existing_output = cand
+                    break
+            except OSError:
+                continue
+        self._detected_existing_output = existing_output
+        if existing_output is not None:
+            self.output_name = existing_output
+
         self._scan_external_tracks()
-        if not self._user_modified:
+        if existing_output is not None and not self._user_modified:
             self._recognize_existing_output()
-        self._refresh_output_status()
+        self._refresh_output_status(
+            mode=self.app.settings.output_mode,
+            gen=self._output_status_gen,
+        )
 
         # Sync the baseline state only if the user hasn't edited tracks yet
         with self._tracks_lock:
@@ -226,9 +303,22 @@ class TrackEditor:
                 self.commit_changes()
         self._init_done = True
 
-    def _refresh_output_status(self):
+    def _schedule_output_status_refresh(self, mode):
+        """Kick off an async output size refresh so draw() never blocks on remote mounts."""
+        self._cached_output_mode = mode
+        self._cached_output_size_mb = None
+        self._output_status_gen += 1
+        gen = self._output_status_gen
+        threading.Thread(
+            target=self._refresh_output_status,
+            kwargs={"mode": mode, "gen": gen},
+            daemon=True,
+        ).start()
+
+    def _refresh_output_status(self, mode=None, gen=None):
         """Cache target output size for the active OutputMode off the draw hot path."""
-        mode = self.app.settings.output_mode
+        if mode is None:
+            mode = self.app.settings.output_mode
         resolved = resolve_output_path(self.media_file, mode)
         size_mb = None
         try:
@@ -236,8 +326,21 @@ class TrackEditor:
                 size_mb = os.path.getsize(resolved) / 1024 / 1024
         except OSError:
             size_mb = None
+        if gen is not None and gen != self._output_status_gen:
+            return
         self._cached_output_mode = mode
         self._cached_output_size_mb = size_mb
+
+    @staticmethod
+    def _is_relevant_external_dir(dir_name: str, base_lower: str) -> bool:
+        """Return True for subfolders that may hold external tracks for this media file."""
+        if dir_name.startswith(".") or dir_name.startswith("converted_"):
+            return False
+        d_lower = dir_name.lower()
+        if d_lower.startswith(base_lower) or (len(d_lower) >= 3 and base_lower.startswith(d_lower)):
+            return True
+        tokens = [tok for tok in re.split(r"[._\-\s()\[\]]+", d_lower) if tok]
+        return any(tok in _EXTERNAL_TRACK_DIR_TOKENS for tok in tokens)
 
     def _scan_external_tracks(self):
         """Scans the directory RECURSIVELY for sibling audio and subtitle files and adds them."""
@@ -266,6 +369,17 @@ class TrackEditor:
                 if current_depth - root_depth > 2:  # Limit to 2 levels deep
                     dirs[:] = []  # Stop descending
                     continue
+                if current_depth == root_depth:
+                    base_lower = base_name.lower()
+                    dirs[:] = [
+                        d for d in dirs if self._is_relevant_external_dir(d, base_lower)
+                    ]
+                else:
+                    dirs[:] = [
+                        d
+                        for d in dirs
+                        if not d.startswith(".") and not d.startswith("converted_")
+                    ]
 
                 for f in files:
                     full = os.path.join(root, f)
@@ -534,7 +648,7 @@ class TrackEditor:
         base_name = os.path.splitext(self.media_file.filename)[0]
         mode = self.app.settings.output_mode
         if self._cached_output_mode != mode:
-            self._refresh_output_status()
+            self._schedule_output_status_refresh(mode)
 
         if mode in (OutputMode.LOCAL, OutputMode.REMOTE):
             output_name = f"converted_{base_name}.mkv"
@@ -1130,8 +1244,8 @@ class TrackEditor:
 
     def _draw_output_dialog(self, height, width):
         """Draw the output-mode selection overlay with contextual output preview."""
-        source_dir = os.path.dirname(os.path.abspath(self.media_file.path))
-        fs_writable = os.access(source_dir, os.W_OK)
+        source_dir = self._source_dir
+        fs_writable = self._fs_writable is not False
         base_name = os.path.splitext(self.media_file.filename)[0]
         dir_name = os.path.basename(os.path.normpath(source_dir))
         is_batch = self.batch_group is not None
@@ -1195,37 +1309,18 @@ class TrackEditor:
         if key in (KEY_ESC, KEY_Q_LOWER, KEY_Q_UPPER, ord("c"), ord("C")):
             self.showing_output_dialog = False
         elif key in (KEY_O_LOWER, KEY_O_UPPER):
-            # Check if source filesystem is writable
-            source_dir = os.path.dirname(os.path.abspath(self.media_file.path))
-            if not os.access(source_dir, os.W_OK):
+            # Use background-cached writability and existing-output checks so Save As never blocks on SMB
+            if self._fs_writable is False:
                 self.status_message = " ⚠ Cannot overwrite: source filesystem is read-only! "
                 self.showing_output_dialog = False
                 return
-
-            # Check for existing outputs that might cause confusion
-            from .progress import resolve_batch_output_path, resolve_output_path
-
-            # Compute residuals matching resolve_output_path / resolve_batch_output_path
-            source_dir = os.path.dirname(os.path.abspath(self.media_file.path))
-            local_out = resolve_output_path(self.media_file, OutputMode.LOCAL)
-            remote_out = resolve_output_path(self.media_file, OutputMode.REMOTE)
-            batch_local = resolve_batch_output_path(
-                self.media_file, OutputMode.LOCAL, source_dir, create_dir=False
-            )
-            batch_remote = resolve_batch_output_path(
-                self.media_file, OutputMode.REMOTE, source_dir, create_dir=False
-            )
-
-            self.residual_file_to_delete = None
-            for cand in (local_out, remote_out, batch_local, batch_remote):
-                if os.path.exists(cand):
-                    self.residual_file_to_delete = cand
-                    break
 
             if self.app.queue_manager.has_pending_task(self.media_file.path):
                 self.status_message = " Error: This file is already in the queue! "
                 self.showing_output_dialog = False
                 return
+
+            self.residual_file_to_delete = self._detected_existing_output
 
             if self.residual_file_to_delete:
                 self.showing_output_dialog = False
@@ -1236,8 +1331,7 @@ class TrackEditor:
                 self.showing_output_dialog = False
                 self._start_conversion()
         elif key in (ord("r"), ord("R")):
-            source_dir = os.path.dirname(os.path.abspath(self.media_file.path))
-            if not os.access(source_dir, os.W_OK):
+            if self._fs_writable is False:
                 self.status_message = " ⚠ Cannot save remotely: source filesystem is read-only! "
                 self.showing_output_dialog = False
                 return

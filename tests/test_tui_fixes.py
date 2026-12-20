@@ -6,10 +6,14 @@ import unicodedata
 import unittest
 from unittest import mock
 
+from trackremux.core.config import AppConfig
 from trackremux.core.library import find_converted_output, find_converted_outputs
 from trackremux.core.models import MediaFile, OutputMode, Track
+from trackremux.core.probe import MediaProbe
 from trackremux.core.scanner import GlobalScanner
 from trackremux.tui.batch_progress import BatchProgressView
+from trackremux.tui.constants import KEY_ENTER, KEY_O_LOWER
+from trackremux.tui.editor import TrackEditor
 from trackremux.tui.explorer import FileExplorer, get_display_name
 from trackremux.tui.help import HelpView
 from trackremux.tui.progress import ProgressView
@@ -28,6 +32,12 @@ class _TinyStdscr:
         pass
 
     def refresh(self):
+        pass
+
+    def attron(self, _attr):
+        pass
+
+    def attroff(self, _attr):
         pass
 
     def addstr(self, _y, _x, text, _attr=0):
@@ -149,6 +159,95 @@ class TUIFixesTests(unittest.TestCase):
         bpv._update_status("frame=150", MediaFile(path="/a.mkv", filename="a.mkv", duration=10.0))
         self.assertEqual(bpv.percent, 99)
         _ = OutputMode.LOCAL
+
+    def test_explorer_and_editor_avoid_blocking_main_thread_io(self):
+        class DummyApp:
+            stdscr = _TinyStdscr(30, 120)
+            mouse_enabled = False
+            config = AppConfig()
+            queue_manager = mock.Mock(has_pending_task=lambda _p: False, get_tasks=lambda: [])
+            queue_worker = mock.Mock(is_running=lambda: False, current_task=None, percent=0)
+            switched = []
+
+            class settings:
+                convert_audio = False
+                output_mode = OutputMode.REMOTE
+                output_mode_chosen = False
+                profile_hint_dismissed = False
+
+            def switch_view(self, view):
+                self.switched.append(view)
+
+        app = DummyApp()
+        with mock.patch("threading.Thread"):
+            exp = FileExplorer(app, self.tmpdir)
+        exp.loading = False
+        exp.dirs = ["SubDir"]
+        exp.files = ["Movie.mkv"]
+        exp.selected_idx = 0
+
+        with (
+            mock.patch("threading.Thread"),
+            mock.patch("os.path.isdir", side_effect=AssertionError("must not stat")),
+        ):
+            exp.handle_input(KEY_ENTER)
+        self.assertIsInstance(app.switched[-1], FileExplorer)
+
+        media = MediaFile(
+            path=os.path.join(self.tmpdir, "Event Horizon (1997).mkv"),
+            filename="Event Horizon (1997).mkv",
+            duration=100.0,
+            tracks=[Track(index=0, codec_name="hevc", codec_type="video", enabled=True)],
+        )
+        with (
+            mock.patch("threading.Thread"),
+            mock.patch.object(MediaProbe, "ensure_verified", side_effect=AssertionError("blocking verify")),
+            mock.patch("os.path.exists", side_effect=AssertionError("blocking exists")),
+            mock.patch("os.access", side_effect=AssertionError("blocking access")),
+            mock.patch("curses.color_pair", return_value=0),
+        ):
+            ed = TrackEditor(app, media)
+            ed.draw()
+            ed.showing_output_dialog = True
+            ed.draw()
+            ed._handle_output_dialog(KEY_O_LOWER)
+
+        self.assertEqual(app.settings.output_mode, OutputMode.OVERWRITE)
+
+        # Verify background init runs verification, writability, and existing-output detection
+        out_path = os.path.join(self.tmpdir, "converted_Event Horizon (1997).mkv")
+        with open(out_path, "wb") as fh:
+            fh.write(b"x")
+        refreshed_media = MediaFile(
+            path=media.path,
+            filename=media.filename,
+            duration=100.0,
+            tracks=[
+                Track(index=0, codec_name="hevc", codec_type="video", enabled=True),
+                Track(index=1, codec_name="ac3", codec_type="audio", language="eng", enabled=True),
+            ],
+        )
+        with mock.patch("threading.Thread"):
+            ed2 = TrackEditor(app, media)
+        with (
+            mock.patch.object(MediaProbe, "ensure_verified", return_value=refreshed_media),
+            mock.patch.object(ed2, "_scan_external_tracks"),
+            mock.patch.object(ed2, "_recognize_existing_output"),
+        ):
+            ed2._background_init()
+        self.assertEqual(ed2._detected_existing_output, out_path)
+        self.assertEqual(ed2.output_name, out_path)
+        self.assertEqual(len(ed2.media_file.tracks), 2)
+        self.assertTrue(ed2._fs_writable)
+
+    def test_external_dir_pruning(self):
+        base = "event horizon (1997)"
+        self.assertTrue(TrackEditor._is_relevant_external_dir("Subs", base))
+        self.assertTrue(TrackEditor._is_relevant_external_dir("Russian Audio", base))
+        self.assertTrue(TrackEditor._is_relevant_external_dir("Event Horizon (1997) Extras", base))
+        self.assertFalse(TrackEditor._is_relevant_external_dir("Dirty Harry", base))
+        self.assertFalse(TrackEditor._is_relevant_external_dir(".trackremux_staging", base))
+        self.assertFalse(TrackEditor._is_relevant_external_dir("converted_Movies", base))
 
 
 if __name__ == "__main__":

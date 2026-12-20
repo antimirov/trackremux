@@ -183,6 +183,48 @@ class QueueSafetyTests(unittest.TestCase):
         self.assertEqual(qm.get_tasks()[0].id, t1.id)
         self.assertEqual(qm.get_tasks()[0].status, "running")
 
+    def test_worker_captures_last_ffmpeg_error_line(self):
+        src = os.path.join(self.tmpdir, "movie.mkv")
+        out_file = os.path.join(self.tmpdir, "converted_movie.mkv")
+        with open(src, "wb") as fh:
+            fh.write(b"x")
+        qm = QueueManager(queue_file_path=self.qpath)
+        task = qm.add_task(_make_media(src), OutputMode.LOCAL, False)
+        worker = QueueWorker(qm)
+
+        def fake_run(*_args, on_attempt_start=None, on_line=None, **_kwargs):
+            if on_attempt_start:
+                on_attempt_start(None, ["ffmpeg"], "copy")
+            if on_line:
+                for line in (
+                    "ffmpeg version 7.0",
+                    "frame=42",
+                    "progress=continue",
+                    "Error submitting packet to muxer: Input/output error",
+                    "Conversion failed!",
+                ):
+                    on_line(line + "\n")
+            return False, 251, ["ffmpeg"], False
+
+        with (
+            mock.patch("trackremux.core.worker.resolve_output_path", return_value=out_file),
+            mock.patch(
+                "trackremux.core.worker.resolve_staging_path", return_value=out_file + ".tmp"
+            ),
+            mock.patch(
+                "trackremux.core.worker.MediaConverter.run_with_fallback",
+                side_effect=fake_run,
+            ),
+        ):
+            worker._process_task(task)
+
+        failed = next(t for t in qm.get_tasks() if t.id == task.id)
+        self.assertEqual(failed.status, "failed")
+        self.assertEqual(
+            failed.error_message,
+            "Process exited with code 251: Error submitting packet to muxer: Input/output error",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
