@@ -1,3 +1,4 @@
+import copy
 import curses
 
 from .constants import (
@@ -90,7 +91,7 @@ class BatchSelectorView:
                 self.selected_idx += 1
         elif key == KEY_ENTER and batches:
             batch = batches[self.selected_idx]
-            media_file = batch.files[0]
+            media_file = copy.deepcopy(batch.files[0])
 
             self.app.switch_view(
                 TrackEditor(self.app, media_file, back_view=self, batch_group=batch)

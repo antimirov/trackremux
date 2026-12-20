@@ -58,14 +58,29 @@ class QueuedTask:
     owner_pid: Optional[int] = None
     ffmpeg_pid: Optional[int] = None
     error_message: Optional[str] = None
+    output_path: Optional[str] = None
+    batch_dir: Optional[str] = None
+    local_cwd: Optional[str] = None
 
     @classmethod
-    def create(cls, media_file: MediaFile, output_mode: OutputMode, convert_audio: bool) -> "QueuedTask":
+    def create(
+        cls,
+        media_file: MediaFile,
+        output_mode: OutputMode,
+        convert_audio: bool,
+        *,
+        output_path: Optional[str] = None,
+        batch_dir: Optional[str] = None,
+        local_cwd: Optional[str] = None,
+    ) -> "QueuedTask":
         return cls(
             id=str(uuid4()),
             media_file_dict=asdict(media_file),
             output_mode=output_mode.value,
-            convert_audio=convert_audio
+            convert_audio=convert_audio,
+            output_path=output_path,
+            batch_dir=batch_dir,
+            local_cwd=local_cwd,
         )
 
     def get_media_file(self) -> MediaFile:
@@ -233,11 +248,27 @@ class QueueManager:
         with self.lock, self._interprocess_lock():
             self._save_unlocked()
 
-    def add_task(self, media_file: MediaFile, output_mode: OutputMode, convert_audio: bool) -> QueuedTask:
+    def add_task(
+        self,
+        media_file: MediaFile,
+        output_mode: OutputMode,
+        convert_audio: bool,
+        *,
+        output_path: Optional[str] = None,
+        batch_dir: Optional[str] = None,
+        local_cwd: Optional[str] = None,
+    ) -> QueuedTask:
         """Add a new task to the queue."""
         with self.lock, self._interprocess_lock():
             self._load_unlocked()
-            task = QueuedTask.create(media_file, output_mode, convert_audio)
+            task = QueuedTask.create(
+                media_file,
+                output_mode,
+                convert_audio,
+                output_path=output_path,
+                batch_dir=batch_dir,
+                local_cwd=local_cwd,
+            )
             task.owner_pid = os.getpid()
             self._tasks.append(task)
             self._save_unlocked()

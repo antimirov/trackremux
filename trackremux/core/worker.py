@@ -1,11 +1,18 @@
 import logging
+import os
 import threading
 import time
 from typing import Optional
 
-from ..tui.progress import atomic_finalize, resolve_output_path, resolve_staging_path
+from ..tui.progress import (
+    atomic_finalize,
+    resolve_batch_output_path,
+    resolve_output_path,
+    resolve_staging_path,
+)
 from .converter import MediaConverter
 from .history import save_command
+from .models import OutputMode
 from .queue import (
     QueuedTask,
     QueueManager,
@@ -100,7 +107,27 @@ class QueueWorker:
                 if track.codec_type == "video" and track.nb_frames:
                     self.total_frames = max(self.total_frames, track.nb_frames)
 
-            output_path = resolve_output_path(media_file, output_mode)
+            if task.output_path:
+                output_path = os.path.abspath(task.output_path)
+                out_dir = os.path.dirname(output_path)
+                if out_dir:
+                    os.makedirs(out_dir, exist_ok=True)
+            elif task.batch_dir:
+                if output_mode == OutputMode.LOCAL and task.local_cwd:
+                    dir_name = os.path.basename(os.path.normpath(task.batch_dir))
+                    base_name = os.path.splitext(media_file.filename)[0]
+                    out_dir = os.path.join(task.local_cwd, f"converted_{dir_name}")
+                    os.makedirs(out_dir, exist_ok=True)
+                    output_path = os.path.join(out_dir, f"{base_name}.mkv")
+                else:
+                    output_path = resolve_batch_output_path(
+                        media_file, output_mode, task.batch_dir
+                    )
+            elif output_mode == OutputMode.LOCAL and task.local_cwd:
+                base_name = os.path.splitext(media_file.filename)[0]
+                output_path = os.path.join(task.local_cwd, f"converted_{base_name}.mkv")
+            else:
+                output_path = resolve_output_path(media_file, output_mode)
             staging_output = resolve_staging_path(output_path)
 
             estimated_size_mb = MediaConverter.estimate_output_size(media_file, task.convert_audio) / 1024 / 1024
