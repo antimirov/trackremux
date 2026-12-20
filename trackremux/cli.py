@@ -589,17 +589,23 @@ def _cmd_donor(args: argparse.Namespace) -> int:
 
 def _resolve_remux_inputs(raw_paths: list[str], batch: bool) -> list[str]:
     files: list[str] = []
+    seen: set[str] = set()
     for raw in raw_paths:
         abs_path = os.path.abspath(raw)
         if os.path.isfile(abs_path):
-            files.append(abs_path)
+            if abs_path not in seen:
+                files.append(abs_path)
+                seen.add(abs_path)
         elif os.path.isdir(abs_path):
             if not batch:
                 raise ValueError(
                     f"'{abs_path}' is a directory. Pass --batch to process all files in a directory."
                 )
             scanned = scan_media_path(abs_path, recursive=False)
-            files.extend(m.path for m in scanned if not m.probe_error)
+            for m in scanned:
+                if not m.probe_error and m.path not in seen:
+                    files.append(m.path)
+                    seen.add(m.path)
         else:
             raise FileNotFoundError(f"Path not found: {abs_path}")
     if not files:
@@ -609,12 +615,17 @@ def _resolve_remux_inputs(raw_paths: list[str], batch: bool) -> list[str]:
 
 def _cmd_remux(args: argparse.Namespace) -> int:
     files = _resolve_remux_inputs(args.files, batch=args.batch)
-    if args.output and len(files) > 1:
-        raise ValueError("--output can only be used when remuxing a single file.")
+    if args.output is not None:
+        if not args.output.strip():
+            raise ValueError("--output path cannot be empty.")
+        if len(files) > 1:
+            raise ValueError("--output can only be used when remuxing a single file.")
     if args.donor and len(files) > 1 and not args.batch:
         raise ValueError("--donor can only be used for a single file or with --batch.")
 
     output_mode = OutputMode(args.mode)
+    if args.output is not None and output_mode == OutputMode.OVERWRITE:
+        raise ValueError("--output cannot be combined with --mode overwrite.")
     cfg = _build_remux_config(args)
     keep = _parse_csv(args.keep)
     drop = _parse_csv(args.drop)
@@ -730,16 +741,39 @@ def _cmd_remux(args: argparse.Namespace) -> int:
                     print(f"Skipped (already queued): {r['source']}")
         return 0
 
+    planned_outputs: list[tuple[MediaFile, str]] = []
+    seen_outputs: dict[str, str] = {}
     for media in prepared:
         if not any(t.enabled for t in media.tracks):
             raise ValueError(f"No tracks remain enabled for '{media.path}'.")
 
-        if args.output:
+        if args.output is not None:
             output_path = os.path.abspath(args.output)
+            if os.path.isdir(output_path) and not os.path.islink(output_path):
+                raise ValueError(f"Output path is a directory: '{output_path}'.")
+            if os.path.realpath(output_path) == os.path.realpath(media.path):
+                raise ValueError(
+                    f"Output path matches input '{media.path}'; use --mode overwrite to replace in place."
+                )
         elif args.batch and len(prepared) > 1:
-            output_path = resolve_batch_output_path(media, output_mode, batch_dir)
+            output_path = resolve_batch_output_path(
+                media, output_mode, batch_dir, create_dir=not args.dry_run
+            )
         else:
             output_path = resolve_output_path(media, output_mode)
+
+        if os.path.isdir(output_path) and not os.path.islink(output_path):
+            raise ValueError(f"Output path is a directory: '{output_path}'.")
+        norm_out = os.path.realpath(output_path)
+        if norm_out in seen_outputs:
+            raise ValueError(
+                f"Output path collision: '{seen_outputs[norm_out]}' and '{media.path}' "
+                f"both resolve to '{output_path}'."
+            )
+        seen_outputs[norm_out] = media.path
+        planned_outputs.append((media, output_path))
+
+    for media, output_path in planned_outputs:
 
         estimated_bytes = MediaConverter.estimate_output_size(media, args.convert_audio)
         cmd = MediaConverter.build_ffmpeg_command(

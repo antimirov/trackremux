@@ -43,7 +43,11 @@ class MediaConverter:
         """
         channels = MediaConverter.get_channel_count(track)
 
-        if track.is_dts_hd_ma or channels > 6:
+        if channels <= 2:
+            return [{"codec": "ac3", "bitrate": "192k", "ac": channels,
+                     "strict_experimental": False,
+                     "label": f"AC3 {track.channel_layout or f'{channels}ch'}"}]
+        elif track.is_dts_hd_ma or channels > 6:
             # DTS-HD MA or plain 7.1 DTS: best we can do in MKV is EAC3 5.1.
             # TrueHD would be ideal but ffmpeg's matroska muxer rejects it (EINVAL).
             # EAC3 at 1024k provides higher quality than AC3 at the same channel count.
@@ -55,10 +59,6 @@ class MediaConverter:
                  "strict_experimental": False,
                  "label": "AC3 5.1"},
             ]
-        elif channels <= 2:
-            return [{"codec": "ac3", "bitrate": "192k", "ac": channels,
-                     "strict_experimental": False,
-                     "label": f"AC3 {track.channel_layout or f'{channels}ch'}"}]
         else:
             ch_out = min(channels, 6)
             return [{"codec": "ac3", "bitrate": "640k", "ac": ch_out,
@@ -80,27 +80,27 @@ class MediaConverter:
                          When None, the first (preferred) entry from the chain is used.
         convert_audio: when True, DTS audio tracks get transcoded per the fallback chain.
         """
-        # 1. Identify all unique source files and their offsets.
-        # The main file is always index 0 with offset 0.
-        # input_files: list of (path, offset_seconds)
+        if not any(t.enabled for t in media_file.tracks):
+            raise ValueError("No enabled tracks to remux.")
+
+        # 1. Identify all unique (source_path, offset) pairs.
+        # The main file with zero offset is always index 0.
         main_path = os.path.abspath(media_file.path)
         input_files: list[tuple[str, float]] = [(main_path, 0.0)]
 
-        # Helper to get or register input index for a path + offset.
         def get_input_index(path, offset: float = 0.0):
             if path is None:
+                norm_offset = 0.0 if abs(offset) <= 0.001 else round(offset, 6)
+                abs_path = main_path
+            else:
+                abs_path = os.path.abspath(path)
+                norm_offset = 0.0 if abs(offset) <= 0.001 else round(offset, 6)
+            if abs_path == main_path and norm_offset == 0.0:
                 return 0
-            abs_path = os.path.abspath(path)
-            if abs_path == main_path:
-                return 0
-            # Reuse existing entry if same path (take max offset seen for it).
-            for idx, (p, _o) in enumerate(input_files):
-                if p == abs_path:
-                    # Update offset to max, so a track's offset wins.
-                    if abs(offset) > abs(_o):
-                        input_files[idx] = (abs_path, offset)
+            for idx, (p, existing_off) in enumerate(input_files):
+                if p == abs_path and existing_off == norm_offset:
                     return idx
-            input_files.append((abs_path, offset))
+            input_files.append((abs_path, norm_offset))
             return len(input_files) - 1
 
         # 2. Build inputs part of the command.
@@ -215,12 +215,20 @@ class MediaConverter:
             if attempt.get("strict_experimental"):
                 cmd.extend(["-strict", "experimental"])
 
-            # Rewrite track title to reflect new codec (or preserve language-enriched fallback title)
-            title = track.tags.get("title", "")
-            if title:
-                new_title = re.sub(r"(?i)\b(?:dts(?:-hd(?:\s*ma)?)?|flac|truehd|pcm)\b", attempt["label"], title)
+            # Rewrite track title to reflect new codec while keeping language-persistence suffix
+            raw_title = track.tags.get("title", "")
+            base_title = fallback_title or raw_title
+            if raw_title:
                 new_title = re.sub(
-                    r"\b(?:1536|768)\s*kbps\b", f"{bitrate or ''}", new_title, flags=re.IGNORECASE
+                    r"(?i)\b(?:dts(?:-hd(?:\s*ma)?)?|flac|truehd|pcm)\b",
+                    attempt["label"],
+                    base_title,
+                )
+                new_title = re.sub(
+                    r"\b(?:1536|768)\s*kbps\b",
+                    f"{bitrate or ''}",
+                    new_title,
+                    flags=re.IGNORECASE,
                 )
                 cmd.extend([f"-metadata:s:a:{a_idx}", f"title={new_title}"])
             elif fallback_title:
@@ -251,33 +259,39 @@ class MediaConverter:
 
         size_diff = 0
         for track in media_file.tracks:
+            is_external = track.source_path is not None
             if not track.enabled:
-                if track.bit_rate:
+                if not is_external and track.bit_rate:
                     size_diff -= int((track.bit_rate * media_file.duration) / 8)
-            elif convert_audio and track.codec_type == "audio" and track.codec_name.lower() in MediaConverter.HD_CODECS:
-                # Track is kept but transcoded; subtract original size, add target size
+            elif (
+                convert_audio
+                and track.codec_type == "audio"
+                and track.codec_name.lower() in MediaConverter.HD_CODECS
+            ):
                 target_chain = MediaConverter.get_audio_fallback_chain(track)
                 target_bitrate_str = target_chain[0].get("bitrate", "640k")
                 target_bitrate = int(target_bitrate_str.replace("k", "000"))
-
-                # If we don't know the original bitrate, we can't accurately subtract it.
-                orig_bitrate = track.bit_rate
-                if not orig_bitrate:
-                    c_name = track.codec_name.lower()
-                    ch = track.channels or 2
-                    if c_name == "flac":
-                        orig_bitrate = 350000 * ch
-                    elif c_name == "truehd":
-                        orig_bitrate = 3000000 if ch <= 6 else 5000000
-                    elif "pcm" in c_name:
-                        orig_bitrate = 768000 * ch
-                    elif track.is_dts_hd_ma:
-                        orig_bitrate = 3500000
-                    else:
-                        orig_bitrate = 1536000
-
-                size_diff -= int((orig_bitrate * media_file.duration) / 8)
-                size_diff += int((target_bitrate * media_file.duration) / 8)
+                if is_external:
+                    size_diff += int((target_bitrate * media_file.duration) / 8)
+                else:
+                    orig_bitrate = track.bit_rate
+                    if not orig_bitrate:
+                        c_name = track.codec_name.lower()
+                        ch = track.channels or 2
+                        if c_name == "flac":
+                            orig_bitrate = 350000 * ch
+                        elif c_name == "truehd":
+                            orig_bitrate = 3000000 if ch <= 6 else 5000000
+                        elif "pcm" in c_name:
+                            orig_bitrate = 768000 * ch
+                        elif track.is_dts_hd_ma:
+                            orig_bitrate = 3500000
+                        else:
+                            orig_bitrate = 1536000
+                    size_diff -= int((orig_bitrate * media_file.duration) / 8)
+                    size_diff += int((target_bitrate * media_file.duration) / 8)
+            elif is_external and track.bit_rate:
+                size_diff += int((track.bit_rate * media_file.duration) / 8)
 
         return max(0, total_size + size_diff)
 
@@ -315,10 +329,6 @@ class MediaConverter:
         )
         cmd.insert(1, "-progress")
         cmd.insert(2, "-")
-
-        # Overwrite output if exists
-        if os.path.exists(output_path):
-            os.remove(output_path)
 
         process = subprocess.Popen(
             cmd,
@@ -358,8 +368,41 @@ class MediaConverter:
                 except OSError:
                     pass
 
+        def _stop_process(proc: Optional[subprocess.Popen]) -> None:
+            if proc is None:
+                return
+            try:
+                if proc.poll() is None:
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
+                    try:
+                        proc.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
+                        try:
+                            proc.wait(timeout=2.0)
+                        except Exception:
+                            pass
+            finally:
+                close_fn = getattr(proc.stdout, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except OSError:
+                        pass
+
+        active_process: Optional[subprocess.Popen] = None
         try:
             while True:
+                if is_cancelled and is_cancelled():
+                    _cleanup_staging()
+                    return False, -1, last_cmd, True
+
                 codec_overrides = (
                     {idx: chains[idx][chain_pos[idx]] for idx in chain_pos} if chain_pos else None
                 )
@@ -379,37 +422,37 @@ class MediaConverter:
                 if on_attempt_start:
                     on_attempt_start(codec_overrides, last_cmd, label)
 
-                process = MediaConverter.convert(
+                active_process = MediaConverter.convert(
                     media_file,
                     staging_path,
                     convert_audio=convert_audio,
                     codec_overrides=codec_overrides,
                 )
                 if on_process_started:
-                    on_process_started(process)
+                    on_process_started(active_process)
 
-                if process.stdout is not None:
-                    for line in process.stdout:
+                if active_process.stdout is not None:
+                    for line in active_process.stdout:
                         if is_cancelled and is_cancelled():
                             break
                         if on_line:
                             on_line(line)
 
                 if is_cancelled and is_cancelled():
-                    if process.poll() is None:
-                        try:
-                            process.terminate()
-                        except Exception:
-                            pass
-                    try:
-                        process.wait(timeout=2.0)
-                    except Exception:
-                        pass
+                    _stop_process(active_process)
+                    active_process = None
                     _cleanup_staging()
                     return False, -1, last_cmd, True
 
-                process.wait()
-                returncode = process.returncode
+                active_process.wait()
+                returncode = active_process.returncode
+                close_fn = getattr(active_process.stdout, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except OSError:
+                        pass
+                active_process = None
 
                 if returncode == 0:
                     if on_attempt_succeeded:
@@ -432,6 +475,7 @@ class MediaConverter:
                 _cleanup_staging()
                 if not advanced:
                     return False, returncode, last_cmd, False
-        except Exception:
+        except BaseException:
+            _stop_process(active_process)
             _cleanup_staging()
             raise

@@ -1,4 +1,5 @@
 import curses
+import errno
 import os
 import shlex
 import shutil
@@ -40,7 +41,12 @@ def resolve_output_path(media_file, output_mode: OutputMode) -> str:
     return os.path.join(os.getcwd(), f"converted_{base_name}.mkv")
 
 
-def resolve_batch_output_path(media_file, output_mode: OutputMode, batch_source_dir: str) -> str:
+def resolve_batch_output_path(
+    media_file,
+    output_mode: OutputMode,
+    batch_source_dir: str,
+    create_dir: bool = True,
+) -> str:
     """
     Determine the output path for a file in a batch conversion.
 
@@ -64,16 +70,20 @@ def resolve_batch_output_path(media_file, output_mode: OutputMode, batch_source_
         parent_dir = os.path.dirname(os.path.normpath(batch_source_dir))
         out_dir = os.path.join(parent_dir, f"converted_{dir_name}")
 
-    os.makedirs(out_dir, exist_ok=True)
+    if create_dir:
+        os.makedirs(out_dir, exist_ok=True)
     return os.path.join(out_dir, out_filename)
 
 
 def resolve_staging_path(output_path: str) -> str:
-    """Return a path inside the hidden staging dir next to the output file."""
+    """Return a unique path inside the hidden staging dir next to the output file."""
     output_dir = os.path.dirname(os.path.abspath(output_path))
     staging_dir = os.path.join(output_dir, STAGING_DIR)
     os.makedirs(staging_dir, exist_ok=True)
-    return os.path.join(staging_dir, os.path.basename(output_path))
+    unique_suffix = f".{os.getpid()}.{uuid4().hex[:8]}"
+    base_name = os.path.basename(output_path)
+    stem, ext = os.path.splitext(base_name)
+    return os.path.join(staging_dir, f"{stem}{unique_suffix}{ext}")
 
 
 def atomic_finalize(staging_path: str, final_path: str, output_mode: OutputMode) -> None:
@@ -83,9 +93,15 @@ def atomic_finalize(staging_path: str, final_path: str, output_mode: OutputMode)
     OVERWRITE mode: move original to .trackremux_trash/, then rename staged.
     Other modes: simply rename staged → final.
 
-    Falls back to shutil.move if os.rename fails (cross-volume).
+    On EXDEV (cross-volume), copies into a temp file in the destination directory
+    and atomically replaces final_path, avoiding partial overwrites.
     """
-    def robust_move(src, dst):
+    if os.path.isdir(final_path) and not os.path.islink(final_path):
+        raise IsADirectoryError(f"Output path is a directory: {final_path}")
+    if os.path.realpath(staging_path) == os.path.realpath(final_path):
+        raise ValueError(f"Staging path and final path are identical: {final_path}")
+
+    def robust_move(src: str, dst: str) -> None:
         """Try to move src to dst with retries for busy/locked files."""
         max_tries = 5
         for i in range(max_tries):
@@ -93,21 +109,34 @@ def atomic_finalize(staging_path: str, final_path: str, output_mode: OutputMode)
                 os.rename(src, dst)
                 return
             except OSError as e:
-                # [Errno 22] Invalid argument or [Errno 16] Resource busy
-                if e.errno in (22, 16) and i < max_tries - 1:
+                if e.errno in (errno.EINVAL, errno.EBUSY) and i < max_tries - 1:
                     time.sleep(1.0 * (i + 1))
                     continue
-                try:
-                    shutil.move(src, dst)
-                    return
-                except OSError as e2:
-                    if e2.errno in (22, 16) and i < max_tries - 1:
-                        time.sleep(1.0 * (i + 1))
-                        continue
-                    raise e2
+                if e.errno == errno.EXDEV:
+                    dst_dir = os.path.dirname(os.path.abspath(dst))
+                    tmp_dst = os.path.join(
+                        dst_dir, f".{os.path.basename(dst)}.{os.getpid()}.{uuid4().hex[:8]}.part"
+                    )
+                    replaced = False
+                    try:
+                        shutil.copy2(src, tmp_dst)
+                        os.replace(tmp_dst, dst)
+                        replaced = True
+                        try:
+                            os.remove(src)
+                        except OSError:
+                            pass
+                        return
+                    finally:
+                        if not replaced and os.path.exists(tmp_dst):
+                            try:
+                                os.remove(tmp_dst)
+                            except OSError:
+                                pass
+                raise
 
     trash_path = None
-    if output_mode == OutputMode.OVERWRITE and os.path.exists(final_path):
+    if output_mode == OutputMode.OVERWRITE and os.path.lexists(final_path):
         # Move original to trash temporarily with unique name (same volume → instant rename)
         trash_dir = os.path.join(os.path.dirname(final_path), TRASH_DIR)
         os.makedirs(trash_dir, exist_ok=True)
@@ -119,11 +148,17 @@ def atomic_finalize(staging_path: str, final_path: str, output_mode: OutputMode)
         robust_move(staging_path, final_path)
     except Exception:
         # Roll back original from trash if final move fails so user never loses source file
-        if trash_path and os.path.exists(trash_path) and not os.path.exists(final_path):
-            try:
-                robust_move(trash_path, final_path)
-            except Exception:
-                pass
+        if trash_path and os.path.lexists(trash_path):
+            if os.path.lexists(final_path):
+                try:
+                    os.remove(final_path)
+                except OSError:
+                    pass
+            if not os.path.lexists(final_path):
+                try:
+                    robust_move(trash_path, final_path)
+                except Exception:
+                    pass
         raise
 
     # Auto-delete trash — the swap succeeded so the original is no longer needed
