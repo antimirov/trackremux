@@ -1,4 +1,3 @@
-import copy
 import re
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -150,72 +149,138 @@ class BatchDetector:
         return batches
 
     @staticmethod
+    def _match_score(template_track, target_track) -> int:
+        """Stable-identity score for pairing a template track with a target track.
+
+        Language is the strongest signal (it survives stream reordering
+        between episodes), then codec/channels, then stream index as a
+        tie-breaker for otherwise identical tracks. A language *edit* on
+        the template still matches via codec+channels+index when no target
+        track carries the edited language.
+        """
+        if template_track.codec_type != target_track.codec_type:
+            return -1
+        score = 0
+        if template_track.display_language.lower() == target_track.display_language.lower():
+            score += 4
+        if template_track.codec_name.lower() == target_track.codec_name.lower():
+            score += 2
+        if template_track.channels is not None and template_track.channels == target_track.channels:
+            score += 1
+        if template_track.index == target_track.index:
+            score += 1
+        if template_track.is_commentary == target_track.is_commentary:
+            score += 1
+        if template_track.is_sdh == target_track.is_sdh:
+            score += 1
+        return score
+
+    @classmethod
+    def _pair_tracks(cls, template_tracks, target_tracks, *, require_language=False):
+        """Greedily pair template tracks to unused target tracks by identity.
+
+        Returns (pairs, unmatched_template, unmatched_target) where pairs
+        preserves template order.
+        """
+        pairs = []
+        unmatched_template = []
+        used = set()
+        for tmpl in template_tracks:
+            best = None
+            best_score = -1
+            for cand in target_tracks:
+                if id(cand) in used:
+                    continue
+                if require_language and (
+                    tmpl.display_language.lower() != cand.display_language.lower()
+                ):
+                    continue
+                score = cls._match_score(tmpl, cand)
+                if score > best_score:
+                    best, best_score = cand, score
+            if best is None or best_score < 0:
+                unmatched_template.append(tmpl)
+            else:
+                used.add(id(best))
+                pairs.append((tmpl, best))
+        unmatched_target = [t for t in target_tracks if id(t) not in used]
+        return pairs, unmatched_template, unmatched_target
+
+    @classmethod
     def apply_template(
+        cls,
         template_media: MediaFile,
         target_file: MediaFile,
         *,
         copy_titles: bool = False,
         copy_external: bool = True,
-    ) -> None:
+    ) -> list:
         """
-        Apply track selection, ordering, language edits, and external/donor tracks
-        from template_media onto target_file without clobbering target stream stats tags.
+        Apply track selection, ordering, and language edits from
+        template_media onto target_file without clobbering target stream
+        stats tags.
+
+        Internal tracks are paired by stable identity (language/codec/
+        channels, index as tie-breaker), not by list position, so a target
+        whose streams are not in template order still gets the right
+        settings. Target tracks with no template counterpart are disabled
+        (never silently left enabled), unless the template has no tracks
+        of that type at all.
+
+        External/donor tracks are never copied verbatim to another episode
+        (episode 1's subtitle/donor file is wrong content for episode 2).
+        Instead, when copy_external is set, the template external tracks'
+        enabled/language state is transferred onto the target's *own*
+        external tracks (discovered per episode) paired by identity.
+        Returns the template external tracks that had no counterpart on
+        the target, so callers can warn instead of silently dropping them.
         """
         tmpl_internal = [t for t in template_media.tracks if t.source_path is None]
         tmpl_external = (
-            [t for t in template_media.tracks if t.source_path is not None and t.enabled]
+            [t for t in template_media.tracks if t.source_path is not None]
             if copy_external
             else []
         )
         target_internal = [t for t in target_file.tracks if t.source_path is None]
-        target_existing_external = [t for t in target_file.tracks if t.source_path is not None]
+        target_external = [t for t in target_file.tracks if t.source_path is not None]
 
-        tmpl_by_type = {
-            "video": [t for t in tmpl_internal if t.codec_type == "video"],
-            "audio": [t for t in tmpl_internal if t.codec_type == "audio"],
-            "subtitle": [t for t in tmpl_internal if t.codec_type == "subtitle"],
-        }
-        target_by_type = {
-            "video": [t for t in target_internal if t.codec_type == "video"],
-            "audio": [t for t in target_internal if t.codec_type == "audio"],
-            "subtitle": [t for t in target_internal if t.codec_type == "subtitle"],
-        }
-
-        # Map each internal track to its ORIGINAL logical position (sorted by stream index),
-        # so reordering tmpl_internal actually reorders target_file.tracks to match.
-        tmpl_logical_pos = {}
-        for ctype, tracks in tmpl_by_type.items():
-            for orig_pos, t in enumerate(sorted(tracks, key=lambda tr: tr.index)):
-                tmpl_logical_pos[id(t)] = (ctype, orig_pos)
-
+        pairs, _unmatched_tmpl, extra_target = cls._pair_tracks(tmpl_internal, target_internal)
         reordered = []
-        used_target_ids = set()
-        for tmpl in tmpl_internal:
-            ctype, pos = tmpl_logical_pos[id(tmpl)]
-            target_typed_list = target_by_type.get(ctype, [])
-            if pos < len(target_typed_list):
-                t_track = target_typed_list[pos]
+        for tmpl, t_track in pairs:
+            t_track.enabled = tmpl.enabled
+            t_track.language = tmpl.language
+            if copy_titles and "title" in tmpl.tags:
+                t_track.tags = dict(t_track.tags)
+                t_track.tags["title"] = tmpl.tags["title"]
+            reordered.append(t_track)
+
+        tmpl_types = {t.codec_type for t in tmpl_internal}
+        for t_track in sorted(extra_target, key=lambda tr: tr.index):
+            if t_track.codec_type in tmpl_types:
+                t_track.enabled = False
+            reordered.append(t_track)
+
+        dropped_external = []
+        if tmpl_external:
+            # External state only transfers to a same-language counterpart:
+            # enabling episode 2's English subtitle because episode 1's
+            # Ukrainian one was enabled would be wrong content, wrong state.
+            ext_pairs, dropped_external, extra_external = cls._pair_tracks(
+                tmpl_external, target_external, require_language=True
+            )
+            for tmpl, t_track in ext_pairs:
                 t_track.enabled = tmpl.enabled
                 t_track.language = tmpl.language
                 if copy_titles and "title" in tmpl.tags:
                     t_track.tags = dict(t_track.tags)
                     t_track.tags["title"] = tmpl.tags["title"]
                 reordered.append(t_track)
-                used_target_ids.add(id(t_track))
-
-        # Preserve any unmatched internal target tracks without cross-type clobbering
-        for t_track in target_internal:
-            if id(t_track) not in used_target_ids:
-                reordered.append(t_track)
-
-        # Preserve pre-existing external tracks on target_file (unless copying template externals
-        # would duplicate the same source_path/index)
-        existing_ext_keys = {(t.source_path, t.index) for t in tmpl_external}
-        for ext_existing in target_existing_external:
-            if (ext_existing.source_path, ext_existing.index) not in existing_ext_keys:
-                reordered.append(ext_existing)
-
-        for ext_tmpl in tmpl_external:
-            reordered.append(copy.deepcopy(ext_tmpl))
+            # Target externals with no template counterpart keep their
+            # current state (discovered disabled, or explicitly enabled by
+            # the caller before applying the template).
+            reordered.extend(extra_external)
+        else:
+            reordered.extend(target_external)
 
         target_file.tracks = reordered
+        return dropped_external

@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- **Donor Alignment Confidence & Batch External Matching** (`#51`, `#54`, `#55`): Recalibrated donor sync confidence by alignment distinctiveness (out-of-window/unrelated envelopes and speed-drifted matches now score below the new 50% import gate instead of ~0.94), align only the donor tracks being imported, and refuse low-confidence auto-aligned imports (manual `--donor-offset` still bypasses; TUI requires an explicit second ENTER). Batch template application now pairs tracks by stable identity instead of list position, disables unmatched extra target tracks, and never copies the template episode's external/donor files to other episodes — per-episode external files are discovered and inherit template state by identity, with dropped template externals reported. External subtitle/audio matching is episode-aware (a generic `Show.srt` no longer attaches to every episode). Prefer-AC3-over-HD is evaluated across internal+external tracks consistently. Envelope extraction now honours ffmpeg failure, donor candidates reached via symlinked directories keep their media info, and recursive scans no longer follow symlinked directories out of the scanned tree.
+
 ## [0.15.8] - 2026-12-20
 
 ### Fixed

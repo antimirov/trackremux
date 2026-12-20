@@ -8,6 +8,7 @@ from ..core.batch import BatchDetector
 from ..core.converter import MediaConverter
 from ..core.donor import DonorAligner
 from ..core.languages import LANGUAGE_MAP
+from ..core.library import discover_external_tracks, external_matches_media
 from ..core.models import OutputMode
 from ..core.preview import MediaPreview
 from ..core.probe import MediaProbe
@@ -145,6 +146,7 @@ class TrackEditor:
         self._donor_track_list: list = []  # audio tracks from donor
         self._donor_track_sel: set[int] = set()  # selected donor track indices
         self._donor_track_cursor = 0  # cursor in track picker
+        self._donor_low_conf_confirmed = False  # explicit override of the confidence gate
 
         base_name = os.path.splitext(self.media_file.filename)[0]
         source_dir = os.path.dirname(os.path.abspath(self.file_path))
@@ -397,33 +399,7 @@ class TrackEditor:
                 is_sub = f.lower().endswith(sub_exts)
 
                 if is_audio or is_sub:
-                    base = base_name.lower()
-                    fname_lower = f.lower()
-
-                    # Mutual Prefix Matching:
-                    # 1. Ext starts with Main (Standard: Movie.en.srt matches Movie.mkv)
-                    # 2. Main starts with Ext (Tagged: Movie[EtHD].mkv matches Movie.srt)
-
-                    matched = False
-
-                    # Case 1: Ext starts with Main
-                    if fname_lower.startswith(base):
-                        rest = fname_lower[len(base) :]
-                        if not rest or rest[0] in (".", "_", "-", " ", "[", "("):
-                            matched = True
-
-                    # Case 2: Main starts with Ext (only if Ext is reasonably long to avoid "The.srt" matching "The Matrix.mkv")
-                    # We must compare stems, not full filename with extension
-                    stem_lower = os.path.splitext(f)[0].lower()
-
-                    if not matched and base.startswith(stem_lower):
-                        # Ensure Ext is not too short (e.g. at least 3 chars)
-                        if len(stem_lower) >= 3:
-                            rest = base[len(stem_lower) :]
-                            if not rest or rest[0] in (".", "_", "-", " ", "[", "("):
-                                matched = True
-
-                    if not matched:
+                    if not external_matches_media(self.media_file.filename, f):
                         continue
 
                     try:
@@ -1203,11 +1179,41 @@ class TrackEditor:
             batch_dir = os.path.dirname(os.path.abspath(self.batch_group.files[0].path))
             local_cwd = os.getcwd() if self.app.settings.output_mode == OutputMode.LOCAL else None
             added_count = 0
+            dropped_external_count = 0
+            template_has_external = any(
+                t.source_path is not None and t.enabled for t in template_media.tracks
+            )
             for f in self.batch_group.files:
                 if qm.has_pending_task(f.path):
                     continue
+                if f.path == template_media.path:
+                    # The template episode itself: queue the edited media
+                    # as-is so its own external/donor tracks are kept.
+                    f_clone = copy.deepcopy(template_media)
+                    qm.add_task(
+                        f_clone,
+                        self.app.settings.output_mode,
+                        self.convert_audio,
+                        batch_dir=batch_dir,
+                        local_cwd=local_cwd,
+                    )
+                    added_count += 1
+                    continue
                 f_clone = copy.deepcopy(f)
-                BatchDetector.apply_template(template_media, f_clone)
+                if template_has_external:
+                    # Find this episode's own external files; the template
+                    # episode's subtitle/donor file must not be copied to
+                    # every episode. Template state transfers by identity.
+                    existing_ext = {
+                        (t.source_path, t.index)
+                        for t in f_clone.tracks
+                        if t.source_path is not None
+                    }
+                    for ext_track in discover_external_tracks(f_clone.path, f_clone):
+                        if (ext_track.source_path, ext_track.index) not in existing_ext:
+                            f_clone.tracks.append(ext_track)
+                dropped = BatchDetector.apply_template(template_media, f_clone)
+                dropped_external_count += sum(1 for t in dropped if t.enabled)
                 qm.add_task(
                     f_clone,
                     self.app.settings.output_mode,
@@ -1222,6 +1228,11 @@ class TrackEditor:
                 return
 
             self.status_message = f" Queued {added_count} items! Processing in background. "
+            if dropped_external_count:
+                self.status_message += (
+                    f" ({dropped_external_count} template external/donor track(s) "
+                    "had no per-episode counterpart and were not copied.)"
+                )
         else:
             if qm.has_pending_task(self.media_file.path):
                 self.status_message = " Error: This file is already in the queue! "
@@ -1909,6 +1920,7 @@ class TrackEditor:
             self._donor_track_sel = set()
             self._donor_track_cursor = 0
             self._donor_computing = True
+            self._donor_low_conf_confirmed = False
             self._donor_offset = cached_offset if cached_conf is not None else 0.0
             self._donor_confidence = cached_conf if cached_conf is not None else 0.0
 
@@ -2015,6 +2027,17 @@ class TrackEditor:
         elif key == KEY_ENTER:
             if not self._donor_track_sel:
                 self.status_message = " No tracks selected. Use SPACE to select. "
+                return
+            if (
+                self._donor_confidence < DonorAligner.MIN_CONFIDENCE
+                and not self._donor_low_conf_confirmed
+            ):
+                self._donor_low_conf_confirmed = True
+                self.status_message = (
+                    f" Alignment confidence {self._donor_confidence:.0%} is below the "
+                    f"{DonorAligner.MIN_CONFIDENCE:.0%} minimum — the offset may be wrong. "
+                    "Press ENTER again to import anyway, ESC to cancel. "
+                )
                 return
             imported = 0
             for i in sorted(self._donor_track_sel):

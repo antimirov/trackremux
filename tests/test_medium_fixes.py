@@ -277,12 +277,14 @@ class MediumFixesTests(unittest.TestCase):
         ep1.tracks.append(
             Track(index=1, codec_name="aac", codec_type="audio", language="ukr", enabled=True, source_path="/donor.mka")
         )
-        BatchDetector.apply_template(ep1, ep2)
+        dropped = BatchDetector.apply_template(ep1, ep2)
         self.assertFalse(ep2.tracks[1].enabled)
         self.assertEqual(ep2.tracks[1].language, "und")
         self.assertEqual(ep2.tracks[1].tags["BPS"], "448000")  # Preserved!
-        self.assertEqual(len(ep2.tracks), 3)
-        self.assertEqual(ep2.tracks[2].source_path, "/donor.mka")
+        # #54: the template episode's donor file is NOT copied to ep2;
+        # it is reported as dropped instead.
+        self.assertEqual(len(ep2.tracks), 2)
+        self.assertEqual([t.source_path for t in dropped], ["/donor.mka"])
 
     # Issue #12: AppConfig TOML comments, escaping, load_error, and language aliases
     def test_app_config_toml_comments_escaping_and_language_aliases(self):
