@@ -1,6 +1,7 @@
 import curses
 import os
 import sys
+import threading
 import time
 import traceback
 from dataclasses import dataclass
@@ -14,6 +15,7 @@ from ..core.scanner import GlobalScanner
 from .constants import APP_TIMEOUT_MS
 from .editor import TrackEditor
 from .explorer import FileExplorer
+from .ui_helpers import clamp_modal, safe_addstr
 
 
 @dataclass
@@ -64,13 +66,15 @@ class TrackRemuxApp:
         self.queue_manager = QueueManager()
         self.queue_worker = QueueWorker(self.queue_manager)
 
-        self.pending_refreshes = set()
+        self._pending_refreshes_lock = threading.Lock()
+        self.pending_refreshes: set[str] = set()
         self.queue_worker.on_task_completed = self._on_task_completed
 
     def _on_task_completed(self, task):
-        filename = os.path.basename(task.media_file_dict.get('path', ''))
-        if filename:
-            self.pending_refreshes.add(filename)
+        full_path = task.media_file_dict.get("path", "")
+        if full_path:
+            with self._pending_refreshes_lock:
+                self.pending_refreshes.add(os.path.abspath(full_path))
 
     def run(self):
         try:
@@ -109,26 +113,26 @@ class TrackRemuxApp:
                     "  [Y] Yes, re-queue them   [N] No, leave them failed"
                 ]
 
-                mw = max(56, max(len(ln) + 4 for ln in lines))
-                mw = min(mw, width - 4)
-                mh = len(lines) + 4
-                my = (height - mh) // 2
-                mx = (width - mw) // 2
+                desired_w = max(56, max(len(ln) + 4 for ln in lines))
+                mw, mh, my, mx = clamp_modal(height, width, desired_w, len(lines) + 4, min_w=20, min_h=5)
 
                 # Draw background box
                 for r in range(mh):
-                    self.stdscr.addstr(my + r, mx, " " * mw, curses.color_pair(3))
+                    safe_addstr(self.stdscr, my + r, mx, " " * mw, curses.color_pair(3))
 
                 # Title
-                title = "─" * (mw - 2)
+                title_inner = max(1, mw - 2)
+                title = "─" * title_inner
                 title_text = " Failed Jobs Detected "
-                tp = (len(title) - len(title_text)) // 2
+                tp = max(0, (title_inner - len(title_text)) // 2)
                 title = title[:tp] + title_text + title[tp + len(title_text) :]
-                self.stdscr.addstr(my, mx + 1, title[: mw - 2], curses.color_pair(3) | curses.A_BOLD)
+                safe_addstr(self.stdscr, my, mx + 1, title[:title_inner], curses.color_pair(3) | curses.A_BOLD)
 
                 # Content
                 for i, ln in enumerate(lines):
-                    self.stdscr.addstr(my + 2 + i, mx, ln[:mw], curses.color_pair(3))
+                    if 2 + i >= mh - 1:
+                        break
+                    safe_addstr(self.stdscr, my + 2 + i, mx, ln[:mw], curses.color_pair(3))
 
                 self.stdscr.refresh()
 
@@ -144,7 +148,11 @@ class TrackRemuxApp:
                     time.sleep(0.05)
 
             if self.single_file:
-                self.current_view = TrackEditor(self, self.start_path)
+                try:
+                    self.current_view = TrackEditor(self, self.start_path)
+                except Exception as exc:
+                    sys.stderr.write(f"Error opening '{self.start_path}': {exc}\n")
+                    return
             else:
                 self.current_view = FileExplorer(self, self.start_path)
 
@@ -155,11 +163,15 @@ class TrackRemuxApp:
                 self.queue_worker.start()
 
             while self.current_view:
-                if self.pending_refreshes:
-                    refresh_fn = getattr(self.current_view, "refresh_metadata", None)
-                    if callable(refresh_fn):
+                with self._pending_refreshes_lock:
+                    if self.pending_refreshes:
                         refs = list(self.pending_refreshes)
                         self.pending_refreshes.clear()
+                    else:
+                        refs = []
+                if refs:
+                    refresh_fn = getattr(self.current_view, "refresh_metadata", None)
+                    if callable(refresh_fn):
                         refresh_fn(refs)
 
                 self.current_view.draw()

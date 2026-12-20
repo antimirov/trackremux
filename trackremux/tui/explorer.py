@@ -46,11 +46,29 @@ from .ui_helpers import clamp_modal, safe_addstr
 
 
 def get_display_name(name, width):
-    """Normalize and truncate name to fit visual width."""
+    """Normalize and truncate name to fit visual terminal column width."""
     normalized = unicodedata.normalize("NFC", name)
-    if len(normalized) <= width:
-        return normalized.ljust(width)
-    return normalized[: width - 3] + "..."
+
+    def _char_width(ch: str) -> int:
+        return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+    def _display_width(s: str) -> int:
+        return sum(_char_width(ch) for ch in s)
+
+    if _display_width(normalized) <= width:
+        pad = max(0, width - _display_width(normalized))
+        return normalized + (" " * pad)
+    target = max(0, width - 3)
+    out: list[str] = []
+    used = 0
+    for ch in normalized:
+        cw = _char_width(ch)
+        if used + cw > target:
+            break
+        out.append(ch)
+        used += cw
+    res = "".join(out) + "..."
+    return res + (" " * max(0, width - _display_width(res)))
 
 
 class FileExplorer:
@@ -221,11 +239,16 @@ class FileExplorer:
         updates = {}
         for filename in filenames:
             base_name = os.path.splitext(filename)[0]
+            conv_mkv_name = f"converted_{base_name}.mkv"
             conv_name = "converted_" + filename
             batch_name = f"{base_name}.mkv"
 
             output_path = None
-            if conv_name in cwd_entries:
+            if conv_mkv_name in cwd_entries:
+                output_path = os.path.join(cwd, conv_mkv_name)
+            elif conv_mkv_name in local_converted:
+                output_path = os.path.join(self.path, conv_mkv_name)
+            elif conv_name in cwd_entries:
                 output_path = os.path.join(cwd, conv_name)
             elif conv_name in local_converted:
                 output_path = os.path.join(self.path, conv_name)
@@ -278,9 +301,18 @@ class FileExplorer:
         self.batches = new_batches
 
     def refresh_metadata(self, filenames):
-        """Forces a re-probe of specifically named files."""
+        """Forces a re-probe of specifically named files belonging to this directory."""
         tasks = []
-        for f in filenames:
+        norm_dir = os.path.normpath(self.path)
+        for item in filenames:
+            if os.path.isabs(item):
+                if os.path.normpath(os.path.dirname(item)) != norm_dir:
+                    continue
+                f = os.path.basename(item)
+            else:
+                f = item
+            if f not in self.files:
+                continue
             with self.metadata_lock:
                 if f in self.metadata:
                     if getattr(self.metadata[f], "probed", False):
@@ -333,6 +365,8 @@ class FileExplorer:
 
         # Potential output paths
         candidates = [
+            os.path.join(os.getcwd(), f"converted_{base_name}.mkv"),
+            os.path.join(self.path, f"converted_{base_name}.mkv"),
             os.path.join(os.getcwd(), "converted_" + filename),
             os.path.join(self.path, "converted_" + filename),
             os.path.join(os.getcwd(), f"converted_{current_dir_name}", f"{base_name}.mkv"),
@@ -464,7 +498,7 @@ class FileExplorer:
                     reverse=rev,
                 )
 
-            # DTS filter: drop files that have no DTS audio track (only when filter on)
+            # HD Audio filter: show files with any HD/lossless codec (TrueHD, PCM, DTS, FLAC)
             if self.dts_filter:
                 files = [
                     f
@@ -472,7 +506,8 @@ class FileExplorer:
                     if f in self.metadata
                     and getattr(self.metadata[f], "probed", False)
                     and any(
-                        t.codec_type == "audio" and t.codec_name.lower() in {"dts", "dts-hd"}
+                        t.codec_type == "audio"
+                        and t.codec_name.lower() in MediaConverter.HD_CODECS
                         for t in self.metadata[f].tracks
                     )
                 ]
@@ -764,7 +799,7 @@ class FileExplorer:
                                         if (
                                             "trackremux_id" in lower_tags
                                             and ex_track.codec_type == "audio"
-                                            and ex_track.codec_name.lower() == "ac3"
+                                            and ex_track.codec_name.lower() in ("ac3", "eac3")
                                         ):
                                             src_idx = int(lower_tags["trackremux_id"])
                                             if any(
@@ -791,8 +826,10 @@ class FileExplorer:
                 attr_override = None
                 if q_status == "running":
                     pct_str = ""
-                    if hasattr(self.app, "queue_worker") and self.app.queue_worker.current_task and self.app.queue_worker.current_task.media_file_dict.get('path') == full_path:
-                        pct_str = f" {self.app.queue_worker.percent}%"
+                    worker = getattr(self.app, "queue_worker", None)
+                    active_task = worker.current_task if worker is not None else None
+                    if worker is not None and active_task and active_task.media_file_dict.get("path") == full_path:
+                        pct_str = f" {worker.percent}%"
                     track_info = f"[ {('RUNNING' + pct_str):^23} ]"
                     attr_override = curses.color_pair(3) | curses.A_BOLD
                 elif q_status == "pending":
@@ -1115,14 +1152,20 @@ class FileExplorer:
                                 )
                             else:
                                 # Open file in editor
-                                media = self.metadata.get(filename)
-                                self.app.switch_view(
-                                    TrackEditor(
-                                        self.app,
-                                        media if media and getattr(media, "probed", False) and not getattr(media, "probe_error", None) else file_path,
-                                        back_view=self,
-                                    )
+                                with self.metadata_lock:
+                                    media = self.metadata.get(filename)
+                                target = (
+                                    media
+                                    if media
+                                    and getattr(media, "probed", False)
+                                    and not getattr(media, "probe_error", None)
+                                    else file_path
                                 )
+                                try:
+                                    self.app.switch_view(TrackEditor(self.app, target, back_view=self))
+                                except Exception as exc:
+                                    with self.metadata_lock:
+                                        self.last_probe_error = str(exc)
                         else:
                             # Single click - just select
                             self.selected_idx = target_idx
@@ -1180,6 +1223,17 @@ class FileExplorer:
                     # Enter directory
                     self.app.switch_view(FileExplorer(self.app, file_path, back_view=self))
                 else:
-                    # Metadata is keyed by filename (basename), not full path
-                    media = self.metadata.get(filename)
-                    self.app.switch_view(TrackEditor(self.app, media if media and getattr(media, "probed", False) and not getattr(media, "probe_error", None) else file_path, back_view=self))
+                    with self.metadata_lock:
+                        media = self.metadata.get(filename)
+                    target = (
+                        media
+                        if media
+                        and getattr(media, "probed", False)
+                        and not getattr(media, "probe_error", None)
+                        else file_path
+                    )
+                    try:
+                        self.app.switch_view(TrackEditor(self.app, target, back_view=self))
+                    except Exception as exc:
+                        with self.metadata_lock:
+                            self.last_probe_error = str(exc)

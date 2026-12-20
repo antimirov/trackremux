@@ -27,6 +27,12 @@ def safe_addstr(stdscr, y: int, x: int, text: str, attr: int = 0) -> None:
 
     try:
         stdscr.addstr(y, x, text[:max_len], attr)
+    except UnicodeEncodeError:
+        try:
+            safe_text = text[:max_len].encode("utf-8", errors="replace").decode("utf-8")
+            stdscr.addstr(y, x, safe_text, attr)
+        except (curses.error, UnicodeEncodeError):
+            pass
     except curses.error:
         pass
 
