@@ -47,7 +47,8 @@ class Track:
         if self.is_commentary_disposition:
             return True
         title = self.tags.get("title", "").lower()
-        # Common commentary keywords
+        if "director's cut" in title:
+            title = title.replace("director's cut", "")
         keywords = ["commentary", "director's", "vfx", "special effects", "behind the scenes"]
         return any(k in title for k in keywords)
 

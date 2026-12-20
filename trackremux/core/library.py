@@ -75,15 +75,15 @@ def normalize_language_code(raw: str) -> str:
 
 
 def guess_language_from_path(rel_path: str) -> Optional[str]:
-    """Guess a 3-letter language code from filename or parent directory tokens."""
+    """Guess a 3-letter language code from filename tokens first, then parent dirs."""
     normalized = rel_path.lower().replace("\\", "/")
-    tokens: list[str] = []
-    for segment in normalized.split("/"):
-        tokens.extend(segment.replace("-", ".").replace("_", ".").split("."))
-
-    for token in tokens:
-        if token in LANGUAGE_MAP:
-            return LANGUAGE_MAP[token]
+    segments = [s for s in normalized.split("/") if s]
+    for segment in reversed(segments):
+        parts = [p for p in re.sub(r"[\s_\-\[\]\(\)]+", ".", segment).split(".") if p]
+        for token in reversed(parts):
+            code = LANGUAGE_MAP.get(token)
+            if code and code != "und":
+                return code
     return None
 
 
@@ -246,7 +246,7 @@ def scan_directory_entries(
                     files.append(entry.name)
                     try:
                         st_t0 = time.monotonic()
-                        st = entry.stat(follow_symlinks=False)
+                        st = entry.stat(follow_symlinks=True)
                         file_stats[entry.name] = (st.st_size, st.st_mtime_ns)
                         if on_event:
                             on_event(
@@ -396,8 +396,19 @@ def scan_media_path(
 
     items: list[MediaFile] = []
     pending_dirs = [abs_path]
+    visited_dirs: set[tuple[int, int]] = set()
     while pending_dirs:
         current = pending_dirs.pop(0)
+        try:
+            st_dir = os.stat(current)
+            dir_key = (st_dir.st_dev, st_dir.st_ino)
+        except OSError as exc:
+            if on_event:
+                on_event("scandir_error", {"dir_path": current, "error": str(exc)})
+            continue
+        if dir_key in visited_dirs:
+            continue
+        visited_dirs.add(dir_key)
         try:
             child_dirs, dir_media = _probe_directory_once(
                 current, force=force, cache=probe_cache, on_event=on_event
@@ -555,13 +566,19 @@ def discover_external_tracks(
         rel_path = os.path.relpath(full, directory)
         guessed_lang = guess_language_from_path(rel_path)
 
+        next_tr_id = max(
+            (t.trackremux_id if t.trackremux_id is not None else t.index for t in media_file.tracks),
+            default=-1,
+        ) + 1
         for track in ext_media.tracks:
             if (is_audio and track.codec_type == "audio") or (
                 is_sub and track.codec_type == "subtitle"
             ):
                 track.source_path = full
                 track.enabled = False
-                if guessed_lang:
+                track.trackremux_id = next_tr_id + len(discovered)
+                # Preserve embedded language tags; only infer when missing or 'und'
+                if guessed_lang and (not track.language or track.language.lower() == "und"):
                     track.language = guessed_lang
                 discovered.append(track)
 
@@ -628,11 +645,16 @@ def import_donor_tracks(
         resolved_offset = float(offset_seconds)
         confidence = 1.0
     else:
+        internal_audio = [t for t in media_file.audio_tracks if t.source_path is None]
         if ref_track is not None:
             target = resolve_track(media_file.tracks, str(ref_track))
+            if target.codec_type != "audio" or target.source_path is not None:
+                raise ValueError(
+                    f"Reference track '{ref_track}' must be an internal audio stream."
+                )
             ref_stream = target.index
-        elif media_file.audio_tracks:
-            ref_stream = media_file.audio_tracks[0].index
+        elif internal_audio:
+            ref_stream = internal_audio[0].index
         else:
             raise ValueError("Target file has no audio track to align against; pass --donor-offset.")
         resolved_offset, confidence = DonorAligner.align_best_track(
@@ -792,10 +814,16 @@ def find_donor_candidates(
     ref_stream: Optional[int] = None
 
     if analyze and matches:
+        internal_audio = [t for t in target_media.audio_tracks if t.source_path is None]
         if ref_track is not None:
-            ref_stream = resolve_track(target_media.tracks, str(ref_track)).index
-        elif target_media.audio_tracks:
-            ref_stream = target_media.audio_tracks[0].index
+            target = resolve_track(target_media.tracks, str(ref_track))
+            if target.codec_type != "audio" or target.source_path is not None:
+                raise ValueError(
+                    f"Reference track '{ref_track}' must be an internal audio stream."
+                )
+            ref_stream = target.index
+        elif internal_audio:
+            ref_stream = internal_audio[0].index
         if ref_stream is not None:
             env_a = DonorAligner._extract_envelope(target_media.path, ref_stream)
 

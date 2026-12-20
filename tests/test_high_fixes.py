@@ -243,13 +243,16 @@ class HighFixesTests(unittest.TestCase):
     def test_media_preview_uses_unique_private_temp_files_and_cleans_up(self):
         fake_media = os.path.join(self.tmpdir, "clip.mkv")
 
-        def fake_run(cmd):
+        def fake_popen(cmd, **_kwargs):
             out = cmd[-1]
             with open(out, "wb") as fh:
                 fh.write(b"RIFFWAVE")
-            return mock.Mock(returncode=0)
+            proc = mock.Mock()
+            proc.wait.return_value = 0
+            proc.poll.return_value = 0
+            return proc
 
-        with mock.patch("trackremux.core.preview.subprocess.run", side_effect=fake_run):
+        with mock.patch("trackremux.core.preview.subprocess.Popen", side_effect=fake_popen):
             p1 = MediaPreview.extract_snippet(fake_media, "audio", 0)
             p2 = MediaPreview.extract_snippet(fake_media, "audio", 0)
 

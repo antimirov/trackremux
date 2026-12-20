@@ -17,7 +17,7 @@ class MediaProbe:
         cmd = [
             "ffprobe",
             "-v",
-            "quiet",
+            "error",
             "-print_format",
             "json",
             "-show_format",
@@ -25,49 +25,65 @@ class MediaProbe:
             file_path,
         ]
 
-        result = subprocess.run(cmd, capture_output=True)
+        result = subprocess.run(cmd, capture_output=True, timeout=60)
         if result.returncode != 0:
-            err_msg = result.stderr.decode("utf-8", errors="replace")
+            err_msg = result.stderr.decode("utf-8", errors="replace").strip()
             raise Exception(f"ffprobe failed: {err_msg}")
 
         try:
             text_data = result.stdout.decode("utf-8")
         except UnicodeDecodeError:
             try:
-                # Fallback to KOI8-R for legacy Russian tags
-                text_data = result.stdout.decode("koi8-r")
+                # Fallback to CP1251 for legacy Windows Cyrillic tags
+                text_data = result.stdout.decode("cp1251")
             except UnicodeDecodeError:
-                try:
-                    # Fallback to CP1251 for legacy Cyrillic tags
-                    text_data = result.stdout.decode("cp1251")
-                except UnicodeDecodeError:
-                    text_data = result.stdout.decode("utf-8", errors="replace")
+                text_data = result.stdout.decode("utf-8", errors="replace")
 
         data = json.loads(text_data)
 
-        format_data = data.get("format", {})
-        streams_data = data.get("streams", [])
+        format_data = data.get("format") or {}
+        streams_data = data.get("streams") or []
+
+        def _safe_float(val, default: float = 0.0) -> float:
+            try:
+                return float(val)
+            except (TypeError, ValueError):
+                return default
+
+        def _safe_int(val, default: int = 0) -> int:
+            try:
+                return int(val)
+            except (TypeError, ValueError):
+                return default
+
+        try:
+            fallback_size = os.path.getsize(file_path)
+        except OSError:
+            fallback_size = 0
 
         media_file = MediaFile(
             path=file_path,
             filename=os.path.basename(file_path),
-            duration=float(format_data.get("duration", 0)),
-            size_bytes=int(format_data.get("size", 0)),
+            duration=_safe_float(format_data.get("duration"), 0.0),
+            size_bytes=_safe_int(format_data.get("size"), fallback_size),
         )
 
         for s in streams_data:
-            codec_type = s.get("codec_type", "unknown")
+            codec_type = s.get("codec_type") or "unknown"
             if codec_type not in ("video", "audio", "subtitle"):
                 continue
 
-            tags = s.get("tags", {})
-            disposition = s.get("disposition", {})
+            tags = s.get("tags") or {}
+            if not isinstance(tags, dict):
+                tags = {}
+            tags_lower = {str(k).lower(): v for k, v in tags.items()}
+            disposition = s.get("disposition") or {}
 
             track = Track(
-                index=int(s.get("index", 0)),
-                codec_name=s.get("codec_name", "unknown"),
+                index=_safe_int(s.get("index"), 0),
+                codec_name=s.get("codec_name") or "unknown",
                 codec_type=codec_type,
-                language=tags.get("language"),
+                language=tags_lower.get("language"),
                 tags=tags,
                 profile=s.get("profile"),
                 channels=s.get("channels"),
@@ -96,17 +112,22 @@ class MediaProbe:
                 ),
             )
 
-            # Try to find bit_rate in multiple places (case-insensitive)
-            tags_lower = {k.lower(): v for k, v in tags.items()}
-            br = s.get("bit_rate") or tags_lower.get("bps") or tags_lower.get("bit_rate") or tags_lower.get("bitrate")
-
-            if br:
+            # Try all candidate bitrate fields until one parses as > 1000 bps
+            for br in (
+                s.get("bit_rate"),
+                tags_lower.get("bps"),
+                tags_lower.get("bit_rate"),
+                tags_lower.get("bitrate"),
+            ):
+                if not br:
+                    continue
                 try:
                     val = int(br)
-                    if val > 1000:  # Threshold for "real" bitrates
+                    if val > 1000:
                         track.bit_rate = val
-                except Exception:
-                    pass
+                        break
+                except (TypeError, ValueError):
+                    continue
 
             # Fallback: Estimate bitrate for audio if missing
             if track.codec_type == "audio" and not track.bit_rate:
@@ -151,8 +172,39 @@ class MediaProbe:
             if cached is not None:
                 return cached
 
+        pre_size: Optional[int] = None
+        pre_mtime: Optional[int] = None
+        pre_hash: Optional[str] = None
+        try:
+            st_before = os.stat(file_path)
+            pre_size = st_before.st_size
+            pre_mtime = st_before.st_mtime_ns
+            from .cache import compute_mini_hash
+
+            pre_hash = compute_mini_hash(file_path, pre_size)
+        except OSError:
+            pass
+
         media_file = MediaProbe.probe(file_path)
-        probe_cache.put(file_path, media_file)
+
+        # Only cache if the file did not change while ffprobe was running (prevents TOCTOU poisoning)
+        try:
+            st_after = os.stat(file_path)
+            if (
+                pre_size is not None
+                and pre_mtime is not None
+                and st_after.st_size == pre_size
+                and st_after.st_mtime_ns == pre_mtime
+            ):
+                probe_cache.put(
+                    file_path,
+                    media_file,
+                    size_bytes=pre_size,
+                    mtime_ns=pre_mtime,
+                    mini_hash=pre_hash,
+                )
+        except OSError:
+            pass
         return media_file
 
     @staticmethod

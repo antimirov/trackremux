@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, List, Optional
 
@@ -60,7 +61,7 @@ class AppConfig:
             return cfg
 
     def save(self, path: Optional[str] = None) -> None:
-        """Write config to disk (creates parent dirs as needed)."""
+        """Write config atomically to disk (creates parent dirs as needed)."""
         target = path or CONFIG_PATH
         parent = os.path.dirname(os.path.abspath(target))
         if parent:
@@ -74,8 +75,29 @@ class AppConfig:
             f"discard_descriptions = {str(self.discard_descriptions).lower()}\n",
             f"discard_sdh = {str(self.discard_sdh).lower()}\n",
         ]
-        with open(target, "w", encoding="utf-8") as fh:
-            fh.writelines(lines)
+        temp_path = ""
+        replaced = False
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=parent or ".",
+                prefix=".config_",
+                suffix=".tmp",
+                delete=False,
+            ) as fh:
+                temp_path = fh.name
+                fh.writelines(lines)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(temp_path, target)
+            replaced = True
+        finally:
+            if not replaced and temp_path and os.path.exists(temp_path):
+                try:
+                    os.remove(temp_path)
+                except OSError:
+                    pass
         self.load_error = None
 
     @property
@@ -87,48 +109,52 @@ class AppConfig:
     # Profile application                                                  #
     # ------------------------------------------------------------------ #
 
-    def get_target_states(self, media_file: "MediaFile") -> dict[int, bool]:
-        """Calculate the desired enabled state for each track based on the profile."""
-        states = {}
+    def get_target_states_by_id(self, media_file: "MediaFile") -> dict[int, bool]:
+        """Calculate desired enabled state keyed by track object identity (id(track))."""
+        states: dict[int, bool] = {}
         for t in media_file.tracks:
             if t.codec_type == "video":
                 continue
 
-            # 1. Base language decision
-            lang = t.language or "und"
+            lang = self._normalize_lang(t.display_language)
             decision = self._should_keep(lang)
             target_enabled = decision if decision is not None else t.enabled
 
-            # 2. Rule-based exclusions (Commentary, Description, SDH)
             if self.discard_commentaries and t.is_commentary:
                 target_enabled = False
-            if self.discard_descriptions and t.is_description:
+            if self.discard_descriptions and t.codec_type == "audio" and t.is_description:
                 target_enabled = False
             if self.discard_sdh and t.codec_type == "subtitle" and t.is_sdh:
                 target_enabled = False
 
-            states[t.index] = target_enabled
+            states[id(t)] = target_enabled
 
         if self.prefer_ac3_over_hd:
             from collections import defaultdict
-            enabled_audio_by_lang = defaultdict(list)
+            enabled_audio_by_lang: dict[str, list[Track]] = defaultdict(list)
             for t in media_file.tracks:
-                if t.codec_type == "audio" and states.get(t.index, t.enabled):
-                    lang = t.language or "und"
-                    enabled_audio_by_lang[lang].append(t)
+                if t.codec_type == "audio" and states.get(id(t), t.enabled):
+                    norm_lang = self._normalize_lang(t.display_language)
+                    enabled_audio_by_lang[norm_lang].append(t)
 
             from .converter import MediaConverter
             for _lang, tracks in enabled_audio_by_lang.items():
-                # Only prefer AC3 if there is a *main* (default) AC3 track,
-                # not a commentary or other secondary AC3 track.
                 has_default_ac3 = any(
                     t.codec_name.lower() == "ac3" and t.is_default for t in tracks
                 )
                 if has_default_ac3:
-                    # Disable HD codecs for this language since we have native main AC3
                     for t in tracks:
                         if t.codec_name.lower() in MediaConverter.HD_CODECS:
-                            states[t.index] = False
+                            states[id(t)] = False
+        return states
+
+    def get_target_states(self, media_file: "MediaFile") -> dict[int, bool]:
+        """Calculate desired enabled state keyed by stream index (internal tracks take priority)."""
+        by_id = self.get_target_states_by_id(media_file)
+        states: dict[int, bool] = {}
+        for t in media_file.tracks:
+            if id(t) in by_id and (t.source_path is None or t.index not in states):
+                states[t.index] = by_id[id(t)]
         return states
 
     def matches(self, media_file: "MediaFile") -> List["Track"]:
@@ -137,18 +163,18 @@ class AppConfig:
         profile were applied. Empty list → profile has nothing to do here.
         """
         candidates = []
-        states = self.get_target_states(media_file)
+        states = self.get_target_states_by_id(media_file)
         for t in media_file.tracks:
-            if t.index in states and t.enabled != states[t.index]:
+            if id(t) in states and t.enabled != states[id(t)]:
                 candidates.append(t)
         return candidates
 
     def apply_to(self, media_file: "MediaFile") -> None:
         """Toggle tracks on/off according to saved preferences."""
-        states = self.get_target_states(media_file)
+        states = self.get_target_states_by_id(media_file)
         for t in media_file.tracks:
-            if t.index in states:
-                t.enabled = states[t.index]
+            if id(t) in states:
+                t.enabled = states[id(t)]
 
     @staticmethod
     def _normalize_lang(lang: str) -> str:
@@ -181,24 +207,40 @@ class AppConfig:
             prefs = data.get("preferences", data)
             if not isinstance(prefs, dict):
                 raise ValueError("Invalid [preferences] section in config.toml")
+
+            def _req_list(key: str) -> List[str]:
+                val = prefs.get(key, [])
+                if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
+                    raise ValueError(f"Expected list of strings for '{key}' in config.toml")
+                return list(val)
+
+            def _req_bool(key: str, fallback_key: Optional[str] = None) -> bool:
+                val = prefs.get(key, prefs.get(fallback_key, False) if fallback_key else False)
+                if not isinstance(val, bool):
+                    raise ValueError(f"Expected boolean for '{key}' in config.toml")
+                return val
+
             return cls(
-                keep_langs=[str(x) for x in prefs.get("keep_langs", [])],
-                discard_langs=[str(x) for x in prefs.get("discard_langs", [])],
-                prefer_ac3_over_hd=bool(
-                    prefs.get("prefer_ac3_over_hd", prefs.get("prefer_ac3_over_dts", False))
-                ),
-                discard_commentaries=bool(prefs.get("discard_commentaries", False)),
-                discard_descriptions=bool(prefs.get("discard_descriptions", False)),
-                discard_sdh=bool(prefs.get("discard_sdh", False)),
+                keep_langs=_req_list("keep_langs"),
+                discard_langs=_req_list("discard_langs"),
+                prefer_ac3_over_hd=_req_bool("prefer_ac3_over_hd", "prefer_ac3_over_dts"),
+                discard_commentaries=_req_bool("discard_commentaries"),
+                discard_descriptions=_req_bool("discard_descriptions"),
+                discard_sdh=_req_bool("discard_sdh"),
             )
 
         cfg = cls()
-        with open(path, encoding="utf-8") as fh:
-            for raw_line in fh:
+        in_preferences = True
+        with open(path, encoding="utf-8") as tf:
+            for raw_line in tf:
                 line = _strip_toml_comment(raw_line).strip()
-                if not line or line.startswith("["):
+                if not line:
                     continue
-                if "=" not in line:
+                if line.startswith("[") and line.endswith("]"):
+                    section = line[1:-1].strip()
+                    in_preferences = section == "preferences"
+                    continue
+                if not in_preferences or "=" not in line:
                     continue
                 key, _, val = line.partition("=")
                 key = key.strip()
@@ -244,13 +286,45 @@ def _strip_toml_comment(line: str) -> str:
 
 
 def _parse_string_list(val: str) -> List[str]:
-    """Parse a TOML inline array of strings like ["eng", "nld"]."""
-    val = val.strip().lstrip("[").rstrip("]")
-    result = []
-    for part in val.split(","):
-        s = part.strip().strip('"').strip("'")
-        if s:
-            result.append(s)
+    """Parse a TOML inline array of strings like [\"eng\", \"nld\"]."""
+    val = val.strip()
+    if not (val.startswith("[") and val.endswith("]")):
+        raise ValueError(f"Expected TOML array, got: {val}")
+    try:
+        parsed = json.loads(val)
+        if isinstance(parsed, list) and all(isinstance(x, str) for x in parsed):
+            return list(parsed)
+    except json.JSONDecodeError:
+        pass
+    inner = val[1:-1]
+    result: List[str] = []
+    i = 0
+    n = len(inner)
+    while i < n:
+        while i < n and inner[i] in " \t,":
+            i += 1
+        if i >= n:
+            break
+        quote = inner[i]
+        if quote in ('"', "'"):
+            i += 1
+            buf: List[str] = []
+            while i < n and inner[i] != quote:
+                if inner[i] == "\\" and quote == '"' and i + 1 < n:
+                    i += 1
+                buf.append(inner[i])
+                i += 1
+            i += 1
+            item = "".join(buf)
+            if item:
+                result.append(item)
+        else:
+            start = i
+            while i < n and inner[i] != ",":
+                i += 1
+            item = inner[start:i].strip()
+            if item:
+                result.append(item)
     return result
 
 
