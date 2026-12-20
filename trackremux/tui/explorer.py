@@ -85,6 +85,9 @@ class FileExplorer:
         self.files = []
         self.filenames = []
         self.loading = True
+        self.syncing = False
+        self.load_status = "Listing directory contents..."
+        self.initial_load_done = threading.Event()
 
         # Metadata storage: {filename: media_file_object}
         self.metadata = {}
@@ -161,15 +164,55 @@ class FileExplorer:
         return result
 
     def _async_load(self):
-        """Load directory contents in background to allow immediate UI render."""
+        """Load snapshot immediately from local SQLite, then reconcile with live directory."""
         try:
-            self.dirs, self.files, file_stats, local_converted = self._scan_directory()
-            self.filenames = self.dirs + self.files
-            self.total_count = len(self.files)
+            cache = get_probe_cache()
+            snapshot = cache.get_dir_snapshot(self.path)
+            if snapshot is not None:
+                snap_dirs, snap_files, snap_stats, snap_converted = snapshot
+                self.dirs = snap_dirs
+                self.files = snap_files
+                self.filenames = snap_dirs + snap_files
+                self.total_count = len(snap_files)
+                snap_hits = cache.get_many(self.path, snap_stats)
+                self._apply_initial_metadata(
+                    snap_stats, snap_hits, snap_converted, check_converted=False
+                )
+                self.syncing = True
+                self.loading = False
+
+            live_dirs, live_files, file_stats, local_converted, ok = self._scan_directory()
+            if not ok:
+                # Keep snapshot entries if live scan failed (e.g. temporarily unavailable share)
+                return
+
+            cache.put_dir_snapshot(self.path, live_dirs, live_files, file_stats, local_converted)
+
+            live_file_set = set(live_files)
+            with self.metadata_lock:
+                stale_keys = [
+                    k
+                    for k in list(self.metadata.keys())
+                    if k not in live_file_set
+                    and not (
+                        (k.endswith("_has_converted") and k[: -len("_has_converted")] in live_file_set)
+                        or (k.endswith("_output_path") and k[: -len("_output_path")] in live_file_set)
+                    )
+                ]
+                for k in stale_keys:
+                    del self.metadata[k]
+
+            self.dirs = live_dirs
+            self.files = live_files
+            self.filenames = live_dirs + live_files
+            self.total_count = len(live_files)
 
             # Seed file sizes from scandir stat results and apply bulk cache lookup
-            cache_hits = get_probe_cache().get_many(self.path, file_stats)
-            self._apply_initial_metadata(file_stats, cache_hits, local_converted)
+            self.load_status = "Checking probe cache..."
+            cache_hits = cache.get_many(self.path, file_stats)
+            self._apply_initial_metadata(
+                file_stats, cache_hits, local_converted, check_converted=True
+            )
 
             # Submit only uncached files to the background scanner
             uncached_files = [f for f in self.files if f not in cache_hits]
@@ -178,11 +221,11 @@ class FileExplorer:
         except Exception:
             pass
         finally:
+            self.syncing = False
             self.loading = False
-            # Force refresh if possible?
-            # The app loop handles it via timeout, so it will appear on next tick.
+            self.initial_load_done.set()
 
-    def _apply_initial_metadata(self, file_stats, cache_hits, local_converted):
+    def _apply_initial_metadata(self, file_stats, cache_hits, local_converted, check_converted=True):
         """Populate metadata with cache hits and unprobed placeholders in one pass."""
         donor_cache = getattr(self.app, "donor_cache", None)
         scanner = getattr(self.app, "scanner", None)
@@ -190,13 +233,15 @@ class FileExplorer:
         with self.metadata_lock:
             for f in self.files:
                 if f in cache_hits:
-                    media = cache_hits[f]
-                    media.probed = True
-                    self.metadata[f] = media
-                    if scanner is not None:
-                        scanner.seed_cached(media.path, media)
-                    if donor_cache is not None:
-                        donor_cache.register(media.path, media.duration)
+                    existing = self.metadata.get(f)
+                    if existing is None or not getattr(existing, "probed", False):
+                        media = cache_hits[f]
+                        media.probed = True
+                        self.metadata[f] = media
+                        if scanner is not None:
+                            scanner.seed_cached(media.path, media)
+                        if donor_cache is not None:
+                            donor_cache.register(media.path, media.duration)
                 elif f not in self.metadata:
                     size = file_stats[f][0] if f in file_stats else 0
                     self.metadata[f] = type(
@@ -209,7 +254,8 @@ class FileExplorer:
             )
 
         if cache_hits:
-            self._bulk_check_converted_status(list(cache_hits.keys()), local_converted)
+            if check_converted:
+                self._bulk_check_converted_status(list(cache_hits.keys()), local_converted)
             if self.probed_count >= 2:
                 self._detect_batches()
 
@@ -393,6 +439,7 @@ class FileExplorer:
         dirs, files = [], []
         file_stats = {}
         local_converted = set()
+        self.load_status = "Listing directory contents..."
         try:
             with os.scandir(self.path) as it:
                 for entry in it:
@@ -401,23 +448,29 @@ class FileExplorer:
                     if entry.is_dir():
                         if not entry.name.startswith("converted_"):
                             dirs.append(entry.name)
+                            self.load_status = (
+                                f"Scanning directory... ({len(dirs)} dirs, {len(files)} videos)"
+                            )
                     elif entry.is_file():
                         if entry.name.startswith("converted_"):
                             local_converted.add(entry.name)
                         elif entry.name.lower().endswith(extensions):
                             files.append(entry.name)
+                            self.load_status = (
+                                f"Scanning directory... ({len(dirs)} dirs, {len(files)} videos)"
+                            )
                             try:
                                 st = entry.stat(follow_symlinks=False)
                                 file_stats[entry.name] = (st.st_size, st.st_mtime_ns)
                             except OSError:
                                 pass
 
-            return sorted(dirs), sorted(files), file_stats, local_converted
+            return sorted(dirs), sorted(files), file_stats, local_converted, True
         except Exception:
-            return [], [], {}, set()
+            return [], [], {}, set(), False
 
     def _get_items_separated(self):
-        dirs, files, _, _ = self._scan_directory()
+        dirs, files, _, _, _ = self._scan_directory()
         return dirs, files
 
     def _prioritize_visible(self, force=False):
@@ -584,7 +637,12 @@ class FileExplorer:
 
         # Batch Indicator in Header
 
-        if t_count > 0:
+        if self.syncing and not self.loading:
+            sync_text = " Syncing... "
+            start_col = header_end + 2
+            if width > start_col + len(sync_text):
+                safe_addstr(self.app.stdscr, 0, start_col, sync_text, curses.color_pair(3))
+        elif t_count > 0:
             if p_count < t_count:
                 # Progress bar (10 chars wide)
                 bar_len = 10
@@ -655,15 +713,34 @@ class FileExplorer:
                 self.app.stdscr.refresh()
                 return
 
-            # Show Loading State
-            msg = " Loading directory contents... "
+            # Show Loading State with live progress and active queue context
+            status_text = getattr(self, "load_status", "Loading directory contents...")
+            msg = f" {status_text} "
             y = height // 2
-            x = max(0, (width - len(msg)) // 2)
-            safe_addstr(self.app.stdscr, y, x, msg, curses.color_pair(5) | curses.A_BOLD)
+            max_w = max(1, width - 2)
+            msg_draw = msg[:max_w]
+            x = max(0, (width - len(msg_draw)) // 2)
+            safe_addstr(self.app.stdscr, y, x, msg_draw, curses.color_pair(5) | curses.A_BOLD)
 
             spinner = "|/-\\"
             cycle = int(time.time() * 10) % 4
             safe_addstr(self.app.stdscr, y + 1, width // 2, spinner[cycle], curses.color_pair(3))
+
+            worker = getattr(self.app, "queue_worker", None)
+            active_task = worker.current_task if worker is not None else None
+            if worker is not None and active_task is not None:
+                active_name = (
+                    active_task.media_file_dict.get("filename")
+                    or os.path.basename(active_task.media_file_dict.get("path", ""))
+                )
+                busy_msg = (
+                    f" Queue busy: {active_name} ({worker.percent}%) — [V] Queue | [Q] Quit "
+                )
+                if len(busy_msg) > max_w:
+                    busy_msg = busy_msg[: max(1, max_w - 3)] + "..."
+                bx = max(0, (width - len(busy_msg)) // 2)
+                if y + 3 < height - 1:
+                    safe_addstr(self.app.stdscr, y + 3, bx, busy_msg, curses.color_pair(3))
 
             self._draw_footer(height, width)
             self.app.stdscr.refresh()

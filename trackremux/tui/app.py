@@ -17,6 +17,19 @@ from .editor import TrackEditor
 from .explorer import FileExplorer
 from .ui_helpers import clamp_modal, safe_addstr
 
+WORKER_DEFER_TIMEOUT_SECONDS = 10.0
+
+
+def _volume_key(path: str) -> str:
+    """Return a pure-string mount/volume prefix without calling stat() on slow shares."""
+    norm = os.path.normpath(os.path.abspath(path))
+    parts = [p for p in norm.split(os.sep) if p]
+    if len(parts) >= 2 and parts[0] in ("Volumes", "mnt", "media"):
+        return os.sep + os.path.join(parts[0], parts[1])
+    if parts:
+        return os.sep + parts[0]
+    return os.sep
+
 
 @dataclass
 class AppSettings:
@@ -65,10 +78,22 @@ class TrackRemuxApp:
         from ..core.worker import QueueWorker
         self.queue_manager = QueueManager()
         self.queue_worker = QueueWorker(self.queue_manager)
+        self.scanner.should_pause_background = self._should_pause_background_scan
 
         self._pending_refreshes_lock = threading.Lock()
         self.pending_refreshes: set[str] = set()
         self.queue_worker.on_task_completed = self._on_task_completed
+
+    def _should_pause_background_scan(self, candidate_path: str) -> bool:
+        """Pause unprioritized probing on the same volume while QueueWorker is actively remuxing."""
+        worker = getattr(self, "queue_worker", None)
+        active_task = worker.current_task if worker is not None else None
+        if active_task is None:
+            return False
+        active_path = active_task.media_file_dict.get("path")
+        if not active_path:
+            return False
+        return _volume_key(candidate_path) == _volume_key(active_path)
 
     def _on_task_completed(self, task):
         full_path = task.media_file_dict.get("path", "")
@@ -158,11 +183,26 @@ class TrackRemuxApp:
 
             self.stdscr.timeout(APP_TIMEOUT_MS)  # Non-blocking getch
 
-            # Start worker immediately to pick up any pending or abandoned tasks
-            if hasattr(self, "queue_worker") and not self.queue_worker.is_running():
+            # Defer worker startup until the initial FileExplorer scan finishes (or fallback timeout)
+            # so ffmpeg doesn't starve the initial SMB directory listing.
+            initial_explorer = None if self.single_file else self.current_view
+            worker_start_pending = hasattr(self, "queue_worker") and not self.queue_worker.is_running()
+            worker_start_deadline = time.monotonic() + WORKER_DEFER_TIMEOUT_SECONDS
+            if self.single_file and worker_start_pending:
                 self.queue_worker.start()
+                worker_start_pending = False
 
             while self.current_view:
+                if worker_start_pending:
+                    load_done = getattr(initial_explorer, "initial_load_done", None)
+                    if (
+                        (load_done is not None and load_done.is_set())
+                        or time.monotonic() >= worker_start_deadline
+                    ):
+                        worker_start_pending = False
+                        if not self.queue_worker.is_running():
+                            self.queue_worker.start()
+
                 with self._pending_refreshes_lock:
                     if self.pending_refreshes:
                         refs = list(self.pending_refreshes)
