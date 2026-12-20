@@ -1145,7 +1145,7 @@ class FileExplorer:
                             filename = sorted_files[target_idx]
                             file_path = os.path.join(self.path, filename)
 
-                            if os.path.isdir(file_path):
+                            if filename in self.dirs:
                                 # Enter directory
                                 self.app.switch_view(
                                     FileExplorer(self.app, file_path, back_view=self)
@@ -1219,7 +1219,7 @@ class FileExplorer:
             if sorted_files:
                 filename = sorted_files[self.selected_idx]
                 file_path = os.path.join(self.path, filename)
-                if os.path.isdir(file_path):
+                if filename in self.dirs:
                     # Enter directory
                     self.app.switch_view(FileExplorer(self.app, file_path, back_view=self))
                 else:

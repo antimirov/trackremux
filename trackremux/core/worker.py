@@ -1,3 +1,4 @@
+import collections
 import logging
 import os
 import threading
@@ -21,6 +22,24 @@ from .queue import (
 )
 
 logger = logging.getLogger(__name__)
+
+_PROGRESS_PREFIXES = (
+    "frame=",
+    "fps=",
+    "bitrate=",
+    "total_size=",
+    "out_time_us=",
+    "out_time_ms=",
+    "out_time=",
+    "dup_frames=",
+    "drop_frames=",
+    "speed=",
+    "progress=",
+    "stream_",
+    "size=",
+    "time=",
+)
+_BANNER_PREFIXES = ("ffmpeg version", "built with", "configuration:", "lib")
 
 
 class QueueWorker:
@@ -132,13 +151,27 @@ class QueueWorker:
 
             estimated_size_mb = MediaConverter.estimate_output_size(media_file, task.convert_audio) / 1024 / 1024
 
+            error_lines: collections.deque[str] = collections.deque(maxlen=10)
+
             def _on_attempt_start(_overrides, _cmd, label):
+                error_lines.clear()
                 self.percent = 0
                 self.status_line = f"Encoding: {label}..." if task.convert_audio else "Remuxing..."
 
             def _on_process_started(proc):
                 self.current_process = proc
                 self.qm.set_task_ffmpeg_pid(task.id, proc.pid)
+
+            def _on_output_line(ln: str):
+                stripped = ln.strip()
+                self._update_progress(stripped, media_file.duration, estimated_size_mb)
+                if (
+                    stripped
+                    and not stripped.startswith(_PROGRESS_PREFIXES)
+                    and not stripped.startswith(_BANNER_PREFIXES)
+                    and stripped.lower() != "conversion failed!"
+                ):
+                    error_lines.append(stripped)
 
             success, returncode, last_cmd, cancelled = MediaConverter.run_with_fallback(
                 media_file,
@@ -147,7 +180,7 @@ class QueueWorker:
                 is_cancelled=self._stop_event.is_set,
                 on_attempt_start=_on_attempt_start,
                 on_process_started=_on_process_started,
-                on_line=lambda ln: self._update_progress(ln.strip(), media_file.duration, estimated_size_mb),
+                on_line=_on_output_line,
             )
 
             if cancelled:
@@ -166,7 +199,13 @@ class QueueWorker:
                 completed_callback = self.on_task_completed
             else:
                 task.status = "failed"
-                self.qm.update_task_status(task.id, "failed", f"Process exited with code {returncode}")
+                err_msg = f"Process exited with code {returncode}"
+                if error_lines:
+                    detail = error_lines[-1]
+                    if len(detail) > 200:
+                        detail = detail[:197] + "..."
+                    err_msg = f"{err_msg}: {detail}"
+                self.qm.update_task_status(task.id, "failed", err_msg)
 
         except KeyboardInterrupt:
             task.status = "pending"
