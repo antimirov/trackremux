@@ -8,7 +8,22 @@ from .models import MediaFile
 
 class MediaConverter:
     # Codec set of high-res audio variants that we transcode when convert_audio is on
-    HD_CODECS = {"dts", "dts-hd", "truehd", "flac", "pcm_bluray", "pcm_s16le", "pcm_s24le", "pcm_s32le"}
+    HD_CODECS = {
+        "dts",
+        "dts-hd",
+        "truehd",
+        "flac",
+        "pcm_bluray",
+        "pcm_s16le",
+        "pcm_s24le",
+        "pcm_s32le",
+        "pcm_s16be",
+        "pcm_s24be",
+        "pcm_s32be",
+        "pcm_f32le",
+        "pcm_f32be",
+        "pcm_u8",
+    }
 
     # Channel-layout name → channel count
     LAYOUT_CHANNELS = {

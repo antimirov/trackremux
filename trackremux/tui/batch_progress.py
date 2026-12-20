@@ -87,16 +87,16 @@ class BatchProgressView:
                 fname = os.path.basename(f.filename)
                 self.status = f"Processing {i+1}/{len(self.files_to_process)}: {fname}"
 
-                # prepare output names — use batch directory layout
-                batch_source_dir = os.path.dirname(os.path.abspath(f.path))
-                output_path = resolve_batch_output_path(f, self.output_mode, batch_source_dir)
-                staging_output = resolve_staging_path(output_path)
-
-                # Apply config
-                self._apply_template(f)
-
                 # Run conversion with HD audio fallback & staging cleanup
                 try:
+                    # prepare output names — use batch directory layout
+                    batch_source_dir = os.path.dirname(os.path.abspath(f.path))
+                    output_path = resolve_batch_output_path(f, self.output_mode, batch_source_dir)
+                    staging_output = resolve_staging_path(output_path)
+
+                    # Apply config
+                    self._apply_template(f)
+
                     def _on_process_started(proc):
                         self.process = proc
 
@@ -192,7 +192,7 @@ class BatchProgressView:
                     if key == "frame" and value.isdigit():
                         current_frame = int(value)
                         if self.total_frames > 0:
-                            self.percent = int((current_frame / self.total_frames) * 100)
+                            self.percent = min(99, int((current_frame / self.total_frames) * 100))
                     elif key in ("out_time_ms", "out_time_us"):
                         try:
                             # ffmpeg -progress uses microseconds for both keys

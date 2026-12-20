@@ -1005,7 +1005,7 @@ def _cmd_profile(args: argparse.Namespace) -> int:
                 continue
             changes = cfg.matches(media)
             if changes:
-                states = cfg.get_target_states(media)
+                states = cfg.get_target_states_by_id(media)
                 report.append(
                     {
                         "path": media.path,
@@ -1017,7 +1017,7 @@ def _cmd_profile(args: argparse.Namespace) -> int:
                                 "language": t.display_language,
                                 "title": t.tags.get("title"),
                                 "from_enabled": t.enabled,
-                                "to_enabled": states[t.index],
+                                "to_enabled": states[id(t)],
                             }
                             for t in changes
                         ],

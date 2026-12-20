@@ -32,7 +32,10 @@ class GlobalScanner:
         """
         with self.queue_lock:
             if clear_priority:
-                self.priority_queue.clear()
+                # Preserve explicit force=True metadata refreshes when prioritizing visible rows
+                self.priority_queue = collections.deque(
+                    item for item in self.priority_queue if item[2]
+                )
 
             if force:
                 for path, _ in items:

@@ -352,13 +352,15 @@ class ProgressView:
             self.done = True
 
     def cancel(self):
+        self.cancelled = True
         if self.process and self.process.poll() is None:
-            self.cancelled = True
             try:
                 self.process.terminate()
             except Exception:
                 pass
             self.status = "Cancelling..."
+        else:
+            self.status = "Cancelled."
 
     def _update_status(self, line):
         line = line.strip()
@@ -582,6 +584,8 @@ class ProgressView:
             return
 
         if self.done:
+            if key not in (curses.KEY_ENTER, 10, 13, KEY_ESC, KEY_Q_LOWER, KEY_Q_UPPER):
+                return
             # Pass success status back to TrackEditor
             self.back_view.status_message = self.status
 

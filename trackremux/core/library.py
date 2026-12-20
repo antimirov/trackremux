@@ -144,6 +144,8 @@ def find_converted_output(file_path: str, cwd: Optional[str] = None) -> Optional
     active_cwd = os.getcwd() if cwd is None else os.path.abspath(cwd)
 
     candidates = [
+        os.path.join(active_cwd, f"converted_{base_name}.mkv"),
+        os.path.join(directory, f"converted_{base_name}.mkv"),
         os.path.join(active_cwd, f"converted_{filename}"),
         os.path.join(directory, f"converted_{filename}"),
         os.path.join(active_cwd, f"converted_{dir_name}", f"{base_name}.mkv"),
@@ -195,6 +197,7 @@ def find_converted_outputs(
         base_name = os.path.splitext(filename)[0]
         dir_name = os.path.basename(os.path.normpath(directory))
 
+        conv_mkv_name = f"converted_{base_name}.mkv"
         conv_name = f"converted_{filename}"
         batch_name = f"{base_name}.mkv"
         batch_cwd_dir = os.path.join(active_cwd, f"converted_{dir_name}")
@@ -204,7 +207,11 @@ def find_converted_outputs(
         )
 
         output_path: Optional[str] = None
-        if conv_name in cwd_entries:
+        if conv_mkv_name in cwd_entries:
+            output_path = os.path.join(active_cwd, conv_mkv_name)
+        elif conv_mkv_name in _cached_listdir(directory):
+            output_path = os.path.join(directory, conv_mkv_name)
+        elif conv_name in cwd_entries:
             output_path = os.path.join(active_cwd, conv_name)
         elif conv_name in _cached_listdir(directory):
             output_path = os.path.join(directory, conv_name)

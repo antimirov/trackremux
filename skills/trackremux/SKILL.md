@@ -81,9 +81,9 @@ agent or script.
      or explicitly list the video stream in `--drop`.
    - **Order of operations** inside `remux`:
      1. Discover external tracks (`--include-external`, optional `--enable-external`)
-        and import donor tracks (`--donor ...`).
-     2. Apply `--set-lang` and `--set-title` (so profile/language rules see the
-        updated tags).
+        and import donor tracks (`--donor ...` on single-file remux).
+     2. Apply `--set-lang` (updates language rules) and `--set-title`
+        (updates commentary/description/SDH classifiers and output title metadata).
      3. Apply profile/rule flags (`--apply-profile`, `--config`, `--keep-langs`,
         `--discard-langs`, `--discard-commentaries`, `--discard-descriptions`,
         `--discard-sdh`, `--prefer-ac3-over-hd`). Imported donor tracks stay
@@ -93,12 +93,13 @@ agent or script.
         tracks keep their relative order after them).
    - Output modes (`--mode`):
      - `local` (default, safest): `<cwd>/converted_<name>.mkv` (or
-       `<cwd>/converted_<dir>/<name>.mkv` for `--batch`).
+       `<cwd>/converted_<dir>/<name>.mkv` for multi-file `--batch`).
      - `remote`: next to the source file as `converted_<name>.mkv` (or
-       `converted_<dir>/<name>.mkv` for `--batch`).
+       `<source_parent>/converted_<dir>/<name>.mkv` for multi-file `--batch`).
      - `overwrite`: atomic staging swap replacing the source file (confirm with
        the user before overwriting originals).
-     - `--output PATH`: explicit output path for single-file remux only.
+     - `--output PATH`: explicit output path for single-file remux only
+       (cannot be combined with `--mode overwrite`).
 
 4. **Verify the result**:
    - Check the JSON result (`status == "completed"`, `output_size_bytes`,

@@ -2,6 +2,7 @@ import curses
 from importlib.metadata import PackageNotFoundError, version
 
 from .constants import KEY_ESC, KEY_H_LOWER, KEY_H_UPPER, KEY_HELP, KEY_Q_LOWER, KEY_Q_UPPER
+from .ui_helpers import safe_addstr
 
 try:
     VERSION = version("trackremux")
@@ -154,58 +155,52 @@ class HelpView:
 
         # Draw Header
         title = f" HELP: {self.view_name} "
-        self.app.stdscr.attron(curses.color_pair(1) | curses.A_BOLD)
-        self.app.stdscr.addstr(0, 0, " " * (width - 1))
-        self.app.stdscr.addstr(0, max(0, (width - len(title)) // 2), title[:width - 1])
-        self.app.stdscr.attroff(curses.color_pair(1) | curses.A_BOLD)
+        header_attr = curses.color_pair(1) | curses.A_BOLD
+        safe_addstr(self.app.stdscr, 0, 0, " " * max(1, width - 1), header_attr)
+        safe_addstr(self.app.stdscr, 0, max(0, (width - len(title)) // 2), title, header_attr)
 
         # Draw content lines
-        max_visible = height - 2
+        max_visible = max(1, height - 2)
         visible_lines = self.lines[self.scroll_y : self.scroll_y + max_visible]
 
         for i, line in enumerate(visible_lines):
             row = i + 1
             if row >= height - 1:
                 break
-            try:
-                stripped = line.strip()
-                # Section headers like [ CONCEPTS ] or [ KEYBOARD SHORTCUTS ]
-                if stripped.startswith("[") and stripped.endswith("]") and "-" not in stripped[:3]:
-                    attr = curses.color_pair(3) | curses.A_BOLD
-                # Lines with keyboard hints like "- SPACE: ..." or "- [C] ..."
-                elif stripped.startswith("- "):
-                    attr = curses.A_NORMAL
-                elif not stripped:
-                    attr = curses.A_NORMAL
-                else:
-                    attr = curses.A_DIM
-                safe_line = line[:width - 4]
-                self.app.stdscr.addstr(row, 2, safe_line, attr)
-            except curses.error:
-                pass
+            stripped = line.strip()
+            if stripped.startswith("[") and stripped.endswith("]") and "-" not in stripped[:3]:
+                attr = curses.color_pair(3) | curses.A_BOLD
+            elif stripped.startswith("- ") or not stripped:
+                attr = curses.A_NORMAL
+            else:
+                attr = curses.A_DIM
+            safe_addstr(self.app.stdscr, row, 2, line[: max(0, width - 4)], attr)
 
         # Scroll indicator
         total = len(self.lines)
-        if total > max_visible:
+        if total > max_visible and height >= 3:
             pct = int(self.scroll_y / max(1, total - max_visible) * 100)
             scroll_hint = f" {pct}% "
-            try:
-                self.app.stdscr.addstr(height - 2, width - len(scroll_hint) - 1, scroll_hint, curses.A_DIM)
-            except curses.error:
-                pass
+            safe_addstr(
+                self.app.stdscr,
+                height - 2,
+                max(0, width - len(scroll_hint) - 1),
+                scroll_hint,
+                curses.A_DIM,
+            )
 
-        # Draw Footer — must NOT write to the very last cell (width-1)
+        # Draw Footer
         footer = " [↑/↓] Scroll | [Q/ESC/?] Close "
-        self.app.stdscr.attron(curses.color_pair(1) | curses.A_BOLD)
-        self.app.stdscr.addstr(height - 1, 0, " " * (width - 1))
-        self.app.stdscr.addstr(height - 1, max(0, (width - len(footer)) // 2), footer[:width - 1])
-        self.app.stdscr.attroff(curses.color_pair(1) | curses.A_BOLD)
+        safe_addstr(self.app.stdscr, height - 1, 0, " " * max(1, width - 1), header_attr)
+        safe_addstr(
+            self.app.stdscr, height - 1, max(0, (width - len(footer)) // 2), footer, header_attr
+        )
 
         self.app.stdscr.refresh()
 
     def handle_input(self, key):
         height, _ = self.app.stdscr.getmaxyx()
-        max_visible = height - 2
+        max_visible = max(1, height - 2)
 
         if key in (KEY_Q_LOWER, KEY_Q_UPPER, KEY_ESC, KEY_HELP, KEY_H_LOWER, KEY_H_UPPER):
             self.app.switch_view(self.back_view)
@@ -213,7 +208,7 @@ class HelpView:
             if self.scroll_y > 0:
                 self.scroll_y -= 1
         elif key == curses.KEY_DOWN:
-            if self.scroll_y < len(self.lines) - max_visible:
+            if self.scroll_y < max(0, len(self.lines) - max_visible):
                 self.scroll_y += 1
         elif key == curses.KEY_PPAGE:  # Page Up
             self.scroll_y = max(0, self.scroll_y - max_visible)
