@@ -111,8 +111,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     if not is_interactive_terminal():
         print(
             "Warning: non-interactive terminal detected (the curses TUI requires a TTY).\n"
-            "Switch to a CLI subcommand instead (e.g. 'trackremux scan <path> --json' "
-            "or 'trackremux inspect <file> --json').",
+            "Switch to a CLI subcommand instead (e.g. 'trackremux scan <path> --json', "
+            "'trackremux inspect <file> --json', or 'trackremux skill').",
             file=sys.stderr,
         )
         build_cli_parser(prog=prog).print_help()

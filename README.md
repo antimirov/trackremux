@@ -176,7 +176,21 @@ trackremux cleanup /path/to/library --json
 ```
 
 #### AI Agent Skill (`SKILL.md`)
-A ready-to-use agent skill is included at [`skills/trackremux/SKILL.md`](skills/trackremux/SKILL.md). To install it for your agent, copy or symlink `skills/trackremux/` into `.agents/skills/trackremux/` (project-scoped) or `~/.gemini/config/skills/trackremux/` (global).
+The agent skill is bundled directly in the package (and stored canonically at [`skills/trackremux/SKILL.md`](skills/trackremux/SKILL.md)), so it works immediately after `pip install` or `uv tool install`:
+
+```bash
+# Print the bundled SKILL.md (or pass --json)
+trackremux skill
+
+# Install into a supported agent's skills directory
+trackremux skill --install hermes   # ~/.hermes/skills/trackremux/SKILL.md
+trackremux skill --install agents   # ./.agents/skills/trackremux/SKILL.md
+trackremux skill --install gemini   # ~/.gemini/config/skills/trackremux/SKILL.md
+trackremux skill --install claude   # ~/.claude/skills/trackremux/SKILL.md
+
+# Or install to a custom directory
+trackremux skill --dir /path/to/skills
+```
 
 ---
 
