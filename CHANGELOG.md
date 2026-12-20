@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- **CLI Validation & JSON Errors** (`#58`): `--limit` must be at least 1, `--donor-offset` must be finite, negative track indexes/selectors are rejected up front, `--enable-external` now implies `--include-external` instead of silently doing nothing, errors under `--json`/`--format json` are emitted as structured `{"error": {"message": ..., "type": ...}}` JSON (including argument errors, exit `2`), and `trackremux -- scan` opens a file named like a subcommand.
+- **Release Workflow Hardening** (`#56`): Manual release dispatch is restricted to `main`/`v*` tags, the release workflow is split into a read-only `build` job (tests, version verification, `uv build`, `dist/` uploaded as an artifact) and a `publish` job that runs no repository/dependency code and only downloads the artifact, publishes to PyPI via OIDC trusted publishing (no password/token secrets referenced anywhere in the workflows), and creates the GitHub Release; existing release assets are never clobbered, the release tag targets the exact built commit, all actions are SHA-pinned, checkouts use `persist-credentials: false` so no `GITHUB_TOKEN` is left in git config, and CI/release workflows use least-privilege `permissions`.
+
 ## [0.15.8] - 2026-12-20
 
 ### Fixed

@@ -11,13 +11,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import shlex
 import shutil
 import sys
 import time
 from importlib import resources
-from typing import Any, Optional, Sequence
+from typing import Any, NoReturn, Optional, Sequence
 
 from .core.batch import BatchDetector
 from .core.cache import close_default_probe_cache
@@ -41,6 +42,7 @@ from .core.library import (
     import_donor_tracks,
     media_to_dict,
     normalize_language_code,
+    parse_track_selector,
     scan_media_path,
     summarize_remux_plan,
 )
@@ -88,7 +90,8 @@ CLI_EPILOG = """CLI subcommands (non-interactive, script/AI-agent friendly; all 
   cleanup [PATH]           Remove leftover .trackremux_trash and .trackremux_staging directories
   skill [--install ...]    Print or install the bundled AI agent SKILL.md
 
-Run 'trackremux <subcommand> --help' for full options."""
+Run 'trackremux <subcommand> --help' for full options.
+Use '--' before a path named like a subcommand, e.g. 'trackremux -- scan'."""
 
 
 def _emit_json(payload: Any) -> None:
@@ -97,6 +100,82 @@ def _emit_json(payload: Any) -> None:
 
 def _wants_json(args: argparse.Namespace) -> bool:
     return bool(getattr(args, "json", False) or getattr(args, "format", "text") == "json")
+
+
+def _argv_wants_json(argv: Sequence[str]) -> bool:
+    """Detect --json/--format json before argparse runs (for parse errors)."""
+    for i, token in enumerate(argv):
+        if token == "--":
+            break
+        if token in ("--json", "--format=json"):
+            return True
+        if token == "--format" and i + 1 < len(argv) and argv[i + 1] == "json":
+            return True
+    return False
+
+
+def _emit_error(message: str, *, as_json: bool, error_type: str = "error") -> None:
+    """Report an error as structured JSON on stdout, or plain text on stderr."""
+    if as_json:
+        _emit_json({"error": {"message": message, "type": error_type}})
+    else:
+        print(f"Error: {message}", file=sys.stderr)
+
+
+def _fail(args: argparse.Namespace, message: str) -> int:
+    _emit_error(message, as_json=_wants_json(args))
+    return 1
+
+
+class _CliArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser that emits structured JSON errors under --json."""
+
+    json_errors: bool = False
+
+    def error(self, message: str) -> NoReturn:
+        if type(self).json_errors:
+            _emit_error(message, as_json=True, error_type="argument_error")
+            self.exit(2)
+        super().error(message)
+        raise AssertionError("unreachable: ArgumentParser.error always exits")
+
+
+def _positive_int(raw: str) -> int:
+    try:
+        value = int(raw)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected an integer, got '{raw}'") from None
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"must be at least 1, got {value}")
+    return value
+
+
+def _non_negative_int(raw: str) -> int:
+    try:
+        value = int(raw)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected an integer, got '{raw}'") from None
+    if value < 0:
+        raise argparse.ArgumentTypeError(f"must be non-negative, got {value}")
+    return value
+
+
+def _finite_float(raw: str) -> float:
+    try:
+        value = float(raw)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected a number, got '{raw}'") from None
+    if not math.isfinite(value):
+        raise argparse.ArgumentTypeError(f"must be a finite number, got '{raw}'")
+    return value
+
+
+def _validate_selectors(selectors: Optional[list[str]], flag: str) -> None:
+    for selector in selectors or []:
+        try:
+            parse_track_selector(selector)
+        except ValueError as exc:
+            raise ValueError(f"Invalid {flag} selector: {exc}") from None
 
 
 class _CliLogger:
@@ -516,8 +595,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
 def _cmd_inspect(args: argparse.Namespace) -> int:
     file_path = os.path.abspath(args.file)
     if not os.path.isfile(file_path):
-        print(f"Error: File '{file_path}' not found.", file=sys.stderr)
-        return 1
+        return _fail(args, f"File '{file_path}' not found.")
 
     media = MediaProbe.probe_cached(file_path, force=args.force)
     if args.include_external:
@@ -590,12 +668,10 @@ def _cmd_batches(args: argparse.Namespace) -> int:
 def _cmd_donor(args: argparse.Namespace) -> int:
     file_path = os.path.abspath(args.file)
     if not os.path.isfile(file_path):
-        print(f"Error: File '{file_path}' not found.", file=sys.stderr)
-        return 1
+        return _fail(args, f"File '{file_path}' not found.")
     search_dir = os.path.abspath(args.search_path or os.path.dirname(file_path))
     if not os.path.isdir(search_dir):
-        print(f"Error: Search directory '{search_dir}' not found.", file=sys.stderr)
-        return 1
+        return _fail(args, f"Search directory '{search_dir}' not found.")
 
     log = _get_logger(args)
     target_media = MediaProbe.probe_cached(file_path, force=args.force)
@@ -663,6 +739,10 @@ def _resolve_remux_inputs(raw_paths: list[str], batch: bool) -> list[str]:
 
 
 def _cmd_remux(args: argparse.Namespace) -> int:
+    if args.enable_external:
+        # Enabling external tracks is meaningless without discovering them;
+        # imply --include-external instead of silently doing nothing.
+        args.include_external = True
     files = _resolve_remux_inputs(args.files, batch=args.batch)
     if args.dry_run and args.enqueue:
         raise ValueError("--dry-run cannot be combined with --enqueue.")
@@ -688,6 +768,11 @@ def _cmd_remux(args: argparse.Namespace) -> int:
     set_lang = _parse_kv_list(args.set_lang, "--set-lang")
     set_title = _parse_kv_list(args.set_title, "--set-title")
     donor_track_ids = _parse_int_csv(args.donor_tracks)
+    _validate_selectors(keep, "--keep")
+    _validate_selectors(drop, "--drop")
+    _validate_selectors(order, "--order")
+    _validate_selectors([k for k, _ in set_lang or []], "--set-lang")
+    _validate_selectors([k for k, _ in set_title or []], "--set-title")
 
     # Probe and prepare media files
     template_media: Optional[MediaFile] = None
@@ -1128,12 +1213,11 @@ def _cmd_queue(args: argparse.Namespace) -> int:
     if action == "move":
         moved = qm.move_task(args.task_id, args.direction, allow_prefix=True)
         if not moved:
-            print(
-                f"Error: Cannot move task '{args.task_id}' "
+            return _fail(
+                args,
+                f"Cannot move task '{args.task_id}' "
                 "(not found, ambiguous, not pending, or already at boundary).",
-                file=sys.stderr,
             )
-            return 1
         if _wants_json(args):
             _emit_json({"moved": args.task_id, "direction": args.direction})
         else:
@@ -1143,11 +1227,10 @@ def _cmd_queue(args: argparse.Namespace) -> int:
     if action == "remove":
         removed = qm.remove_task(args.task_id, allow_prefix=True)
         if not removed:
-            print(
-                f"Error: Task '{args.task_id}' not found, ambiguous, or currently running.",
-                file=sys.stderr,
+            return _fail(
+                args,
+                f"Task '{args.task_id}' not found, ambiguous, or currently running.",
             )
-            return 1
         if _wants_json(args):
             _emit_json({"removed": args.task_id})
         else:
@@ -1204,8 +1287,7 @@ def _cmd_queue(args: argparse.Namespace) -> int:
 def _cmd_cleanup(args: argparse.Namespace) -> int:
     cleanup_path = os.path.abspath(args.path)
     if not os.path.isdir(cleanup_path):
-        print(f"Error: '{cleanup_path}' is not a directory.", file=sys.stderr)
-        return 1
+        return _fail(args, f"'{cleanup_path}' is not a directory.")
     return run_cleanup(cleanup_path, as_json=_wants_json(args))
 
 
@@ -1277,11 +1359,13 @@ def _cmd_skill(args: argparse.Namespace) -> int:
 
 
 def build_cli_parser(prog: str = "trackremux") -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _CliArgumentParser(
         prog=prog,
         description="TrackRemux CLI — non-interactive media inspection, track editing, and remuxing",
     )
-    subparsers = parser.add_subparsers(dest="command", required=True)
+    subparsers = parser.add_subparsers(
+        dest="command", required=True, parser_class=_CliArgumentParser
+    )
 
     # scan
     p_scan = subparsers.add_parser("scan", help="Scan, filter, and sort media files in a folder")
@@ -1312,7 +1396,9 @@ def build_cli_parser(prog: str = "trackremux") -> argparse.ArgumentParser:
         help="Filter files: all, dts (DTS/DTS-HD), or hd (TrueHD/PCM/DTS/FLAC)",
     )
     p_scan.add_argument("--search", help="Case-insensitive substring filter on filename/path")
-    p_scan.add_argument("--limit", type=int, help="Maximum number of results to output")
+    p_scan.add_argument(
+        "--limit", type=_positive_int, help="Maximum number of results to output (at least 1)"
+    )
     p_scan.add_argument("--force", action="store_true", help="Bypass probe cache and re-probe")
     p_scan.add_argument("--tracks", action="store_true", help="Include stream details per file")
     _add_format_args(p_scan)
@@ -1373,7 +1459,7 @@ def build_cli_parser(prog: str = "trackremux") -> argparse.ArgumentParser:
     p_rmx.add_argument(
         "--enable-external",
         action="store_true",
-        help="Enable discovered external tracks (use with --include-external)",
+        help="Enable discovered external tracks (implies --include-external)",
     )
     p_rmx.add_argument("--donor", help="Donor media file to import audio track(s) from")
     p_rmx.add_argument(
@@ -1382,12 +1468,12 @@ def build_cli_parser(prog: str = "trackremux") -> argparse.ArgumentParser:
     )
     p_rmx.add_argument(
         "--donor-ref-track",
-        type=int,
+        type=_non_negative_int,
         help="Reference audio stream index in target file for donor alignment",
     )
     p_rmx.add_argument(
         "--donor-offset",
-        type=float,
+        type=_finite_float,
         help="Manual donor sync offset in seconds (skips ebur128 auto-alignment)",
     )
     p_rmx.add_argument("--donor-lang", help="Override language code for imported donor track(s)")
@@ -1439,14 +1525,18 @@ def build_cli_parser(prog: str = "trackremux") -> argparse.ArgumentParser:
         action="store_true",
         help="Run ebur128 loudness alignment across all matching candidates",
     )
-    p_donor.add_argument("--ref-track", type=int, help="Target audio stream index for alignment")
+    p_donor.add_argument(
+        "--ref-track", type=_non_negative_int, help="Target audio stream index for alignment"
+    )
     p_donor.add_argument("--force", action="store_true", help="Bypass probe cache")
     _add_format_args(p_donor)
     p_donor.set_defaults(handler=_cmd_donor)
 
     # profile
     p_prof = subparsers.add_parser("profile", help="Manage language/rule config profiles")
-    prof_sub = p_prof.add_subparsers(dest="profile_action", required=True)
+    prof_sub = p_prof.add_subparsers(
+        dest="profile_action", required=True, parser_class=_CliArgumentParser
+    )
 
     p_pshow = prof_sub.add_parser("show", help="Show current profile settings")
     p_pshow.add_argument("--config", help="Path to TOML profile file")
@@ -1472,7 +1562,9 @@ def build_cli_parser(prog: str = "trackremux") -> argparse.ArgumentParser:
 
     # queue
     p_queue = subparsers.add_parser("queue", help="Manage and execute persistent remux queue")
-    q_sub = p_queue.add_subparsers(dest="queue_action", required=True)
+    q_sub = p_queue.add_subparsers(
+        dest="queue_action", required=True, parser_class=_CliArgumentParser
+    )
 
     p_qlist = q_sub.add_parser("list", help="List queued jobs")
     p_qlist.add_argument("--status", choices=("pending", "running", "completed", "failed"))
@@ -1543,7 +1635,11 @@ def run_cli(
 ) -> int:
     """Execute a CLI subcommand invocation and return its exit code."""
     parser = build_cli_parser(prog=prog)
-    args = parser.parse_args(list(argv))
+    _CliArgumentParser.json_errors = _argv_wants_json(argv)
+    try:
+        args = parser.parse_args(list(argv))
+    finally:
+        _CliArgumentParser.json_errors = False
     eff_verbose = bool(verbose or getattr(args, "verbose", False))
     eff_debug = bool(debug or getattr(args, "debug", False))
     log = _CliLogger(verbose=eff_verbose, debug=eff_debug)
@@ -1554,15 +1650,18 @@ def run_cli(
     except KeyboardInterrupt:
         if eff_debug:
             raise
-        print("\nCancelled (interrupted).", file=sys.stderr, flush=True)
+        if _wants_json(args):
+            _emit_error("Cancelled (interrupted).", as_json=True, error_type="interrupted")
+        else:
+            print("\nCancelled (interrupted).", file=sys.stderr, flush=True)
         return 130
     except (FileNotFoundError, ValueError) as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        _emit_error(str(exc), as_json=_wants_json(args), error_type=type(exc).__name__)
         return 1
     except Exception as exc:
         if eff_debug:
             raise
-        print(f"Error: {exc}", file=sys.stderr)
+        _emit_error(str(exc), as_json=_wants_json(args), error_type=type(exc).__name__)
         return 1
     finally:
         try:

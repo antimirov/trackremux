@@ -499,5 +499,132 @@ class CLISubcommandsTests(unittest.TestCase):
         self.assertTrue(os.path.isfile(expected_agents))
 
 
+class CliValidationTests(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="trackremux_cli_validation_")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _run(self, argv: list[str]) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            try:
+                rc = run_cli(argv)
+            except SystemExit as exc:  # argparse argument errors
+                rc = int(exc.code or 0)
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_limit_must_be_positive(self):
+        for bad in ("-1", "0"):
+            rc, out, _ = self._run(["scan", self.tmpdir, "--limit", bad, "--json"])
+            self.assertEqual(rc, 2)
+            payload = json.loads(out)
+            self.assertEqual(payload["error"]["type"], "argument_error")
+            self.assertIn("--limit", payload["error"]["message"])
+
+    def test_donor_offset_must_be_finite(self):
+        for bad in ("nan", "inf", "-inf"):
+            rc, out, _ = self._run(
+                ["remux", "x.mkv", f"--donor-offset={bad}", "--json"]
+            )
+            self.assertEqual(rc, 2)
+            self.assertIn("finite", json.loads(out)["error"]["message"])
+
+    def test_negative_track_indexes_rejected(self):
+        cases = [
+            ["remux", "x.mkv", "--donor-ref-track", "-1", "--json"],
+            ["donor", "x.mkv", "--ref-track", "-2", "--json"],
+        ]
+        for argv in cases:
+            rc, out, _ = self._run(argv)
+            self.assertEqual(rc, 2, argv)
+            self.assertIn("non-negative", json.loads(out)["error"]["message"])
+
+        movie = os.path.join(self.tmpdir, "movie.mkv")
+        with open(movie, "wb") as fh:
+            fh.write(b"x")
+        for argv in (
+            ["remux", movie, "--keep=-1", "--dry-run", "--json"],
+            ["remux", movie, "--drop=pos:-1", "--dry-run", "--json"],
+            ["remux", movie, "--set-lang=-1=eng", "--dry-run", "--json"],
+            ["remux", movie, "--donor-tracks=-1", "--dry-run", "--json"],
+        ):
+            rc, out, _ = self._run(argv)
+            self.assertEqual(rc, 1, argv)
+            self.assertIn("error", json.loads(out))
+
+    def test_json_operational_error_is_structured(self):
+        rc, out, err = self._run(["inspect", "/nonexistent.mkv", "--json"])
+        self.assertEqual(rc, 1)
+        self.assertIn("not found", json.loads(out)["error"]["message"])
+        self.assertEqual(err, "")
+
+        rc, out, _ = self._run(["inspect", "/nonexistent.mkv", "--format", "json"])
+        self.assertEqual(rc, 1)
+        self.assertIn("error", json.loads(out))
+
+        rc, out, err = self._run(["inspect", "/nonexistent.mkv"])
+        self.assertEqual(rc, 1)
+        self.assertEqual(out, "")
+        self.assertIn("Error:", err)
+
+    def test_enable_external_implies_include_external(self):
+        movie = os.path.join(self.tmpdir, "movie.mkv")
+        with open(movie, "wb") as fh:
+            fh.write(b"x")
+        media = _make_media(
+            movie,
+            tracks=[
+                Track(index=0, codec_name="hevc", codec_type="video"),
+                Track(index=1, codec_name="aac", codec_type="audio", language="eng"),
+            ],
+        )
+        ext = Track(
+            index=0,
+            codec_name="subrip",
+            codec_type="subtitle",
+            language="eng",
+            source_path=os.path.join(self.tmpdir, "movie.en.srt"),
+            enabled=False,
+        )
+        with (
+            mock.patch(
+                "trackremux.cli.MediaProbe.probe_cached", return_value=media
+            ),
+            mock.patch(
+                "trackremux.cli.discover_external_tracks", return_value=[ext]
+            ) as mock_discover,
+        ):
+            rc, out, _ = self._run(
+                ["remux", movie, "--enable-external", "--dry-run", "--json"]
+            )
+        self.assertEqual(rc, 0)
+        mock_discover.assert_called_once()
+        self.assertTrue(ext.enabled)
+        enabled = json.loads(out)["results"][0]["enabled_tracks"]
+        self.assertTrue(any(t["source_path"] for t in enabled))
+
+    def test_dashdash_opens_file_named_like_subcommand(self):
+        target = os.path.join(self.tmpdir, "scan")
+        with open(target, "wb") as fh:
+            fh.write(b"x")
+        orig_cwd = os.getcwd()
+        try:
+            os.chdir(self.tmpdir)
+            with (
+                mock.patch.object(
+                    entrypoint, "is_interactive_terminal", return_value=True
+                ),
+                mock.patch.object(entrypoint, "start_tui") as mock_tui,
+            ):
+                entrypoint.main(["--", "scan"])
+        finally:
+            os.chdir(orig_cwd)
+        mock_tui.assert_called_once_with(
+            os.path.join(self.tmpdir, "scan"), single_file=True
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
