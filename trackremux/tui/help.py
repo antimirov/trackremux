@@ -7,7 +7,7 @@ from .ui_helpers import safe_addstr
 try:
     VERSION = version("trackremux")
 except PackageNotFoundError:
-    VERSION = "0.15.7"
+    VERSION = "0.15.8"
 
 # Help content for various screens
 HELP_CONTENT = {

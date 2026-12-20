@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.15.8] - 2026-12-20
+
+### Fixed
+- **Transient SMB/I/O Auto-Retries & Error Extraction** (`#46`): Expanded `QueueWorker`'s rolling `ffmpeg` line buffer to 40 lines, skipped `[out#...]` muxer summary lines and bare `Conversion failed!`, and prioritized lines matching error keywords so failures surface the actual read/write/muxer error. Added automatic retries (`MAX_IO_RETRIES = 2`, 3s → 6s interruptible backoff via `_stop_event.wait()`) for exit code `251`/`-5` (`EIO`), transient SMB/network error messages, and retryable `OSError` errnos (`EIO`, `ETIMEDOUT`, `ESTALE`, `EHOSTDOWN`, `ECONNRESET`, `ENETDOWN`, `ENETUNREACH`), skipping retries on permanent errors (`no space left`, `permission denied`, `read-only file system`). Resets to `pending` if cancelled during backoff, records `(after N attempts)` on exhausted retries, and documents retries in `QueueView` Help.
+
 ## [0.15.7] - 2026-12-20
 
 ### Changed
