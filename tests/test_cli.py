@@ -436,12 +436,12 @@ class CLISubcommandsTests(unittest.TestCase):
             mock_run.assert_called_once()
             self.assertTrue(mock_run.call_args.kwargs["debug"])
 
-    def test_skill_bundle_matches_canonical_copy(self):
+    def test_single_canonical_skill_file(self):
         repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         canonical = os.path.join(repo_root, "skills", "trackremux", "SKILL.md")
-        bundled = os.path.join(repo_root, "trackremux", "skill", "SKILL.md")
-        with open(canonical, "rb") as fh_c, open(bundled, "rb") as fh_b:
-            self.assertEqual(fh_c.read(), fh_b.read())
+        duplicate = os.path.join(repo_root, "trackremux", "skill", "SKILL.md")
+        self.assertTrue(os.path.isfile(canonical))
+        self.assertFalse(os.path.exists(duplicate))
 
     def test_skill_subcommand_print_json_and_install(self):
         rc, out, _ = self._run(["skill"])

@@ -20,14 +20,25 @@ trackremux = "trackremux.__main__:main"
 package = true
 
 [build-system]
-requires = ["setuptools>=61.0"]
-build-backend = "setuptools.build_meta"
+requires = ["hatchling>=1.27.0"]
+build-backend = "hatchling.build"
 
-[tool.setuptools.packages.find]
-include = ["trackremux*"]
+[tool.hatch.build.targets.wheel]
+packages = ["trackremux"]
 
-[tool.setuptools.package-data]
-trackremux = ["skill/SKILL.md"]
+[tool.hatch.build.targets.wheel.force-include]
+"skills/trackremux/SKILL.md" = "trackremux/skill/SKILL.md"
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "/trackremux",
+    "/skills/trackremux/SKILL.md",
+    "/tests",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/LICENSE",
+    "/pyproject.toml",
+]
 
 [dependency-groups]
 dev = [

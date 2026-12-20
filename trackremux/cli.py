@@ -1210,13 +1210,23 @@ def _cmd_cleanup(args: argparse.Namespace) -> int:
 
 
 def load_skill_markdown() -> str:
-    """Load the bundled AI agent SKILL.md from package resources."""
-    return (
-        resources.files("trackremux")
-        .joinpath("skill")
-        .joinpath("SKILL.md")
-        .read_text(encoding="utf-8")
-    )
+    """Load the bundled AI agent SKILL.md from package resources or source checkout."""
+    try:
+        return (
+            resources.files("trackremux")
+            .joinpath("skill")
+            .joinpath("SKILL.md")
+            .read_text(encoding="utf-8")
+        )
+    except FileNotFoundError:
+        repo_skill = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "skills",
+            "trackremux",
+            "SKILL.md",
+        )
+        with open(repo_skill, "r", encoding="utf-8") as fh:
+            return fh.read()
 
 
 def _resolve_skill_install_path(target: Optional[str], custom_dir: Optional[str]) -> str:
