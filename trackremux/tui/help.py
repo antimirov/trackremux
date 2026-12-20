@@ -67,6 +67,12 @@ lossless (no quality loss), extremely fast, and saves space.
 - TRACK REORDERING: Use Shift+Arrow to move tracks. The first audio and
   subtitle tracks will be the 'default' in most players.
 
+[ OUTPUT MODES ]
+- OVR (Overwrite): Stages to .trackremux_staging/, then atomically
+  replaces the original file (keeping the old copy in .trackremux_trash/).
+- REM (Remote):    Saves converted_<name>.mkv next to the source file.
+- LOC (Local):     Saves converted_<name>.mkv in your current directory.
+
 [ KEYBOARD SHORTCUTS ]
 - SPACE:        Toggle selected track (Keep vs. Discard).
 - UP / DOWN:    Navigate tracks.
@@ -125,6 +131,38 @@ automatic fallbacks that occurred during audio conditioning.
 [ Task Queue ] -- Background remux manager.
 
 View pending, running, completed, and failed conversions across TrackRemux.
+Each row shows a summary like: [OVR|COPY] v:1 a:5→2 (eng,ukr) s:4→2 10.0G→7.1G
+
+[ STATUS TAGS ]
+- [COMPLETED]:  Finished successfully and finalized to its destination.
+- [RUNNING  ]:  Currently being processed by ffmpeg (progress bar above).
+- [PENDING  ]:  Waiting to run in top-to-bottom order.
+- [FAILED   ]:  Exited with error (select row to read reason on row 3).
+- [PID:12345]:  Task was queued by another process ID. Dead sessions are
+                adopted automatically when the worker reaches them.
+
+[ OUTPUT MODE | AUDIO ACTION ]
+- OVR:   Overwrite — stages in .trackremux_staging/, swaps atomically,
+         and moves the original file into .trackremux_trash/.
+- REM:   Remote — writes converted_<name>.mkv next to the source file.
+- LOC:   Local — writes converted_<name>.mkv in the current directory.
+- COPY:  Direct stream copy (no audio transcoding needed).
+- AC3:   Transcodes kept HD audio (DTS/TrueHD/FLAC/PCM) to AC3.
+- EAC3:  Transcodes kept HD audio to EAC3 (with AC3 fallback on error).
+- HD→:   Mixed AC3/EAC3 transcode targets across kept HD audio tracks.
+
+[ TRACK & SIZE DELTAS ]
+- v / a / s:     Video, audio, and subtitle counts as before→after
+                 (internal source tracks → enabled output tracks; a single
+                 number means the count is unchanged; donor/external tracks
+                 can raise the "after" count).
+- (eng,ukr):     Languages of kept audio tracks (truncated after 12 chars).
+- 10.0G→7.1G:    Original → estimated output size (shown on wide terminals,
+                 width ≥ 115).
+
+[ NOTES ]
+- Quitting or pausing resets the active job to PENDING and removes its
+  staging file; ffmpeg restarts that file from 0% when resumed.
 
 [ KEYBOARD SHORTCUTS ]
 - UP / DOWN:    Navigate queued jobs.
