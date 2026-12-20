@@ -1,9 +1,11 @@
 import collections
+import errno
 import logging
 import os
+import re
 import threading
 import time
-from typing import Optional
+from typing import Optional, Sequence
 
 from ..tui.progress import (
     atomic_finalize,
@@ -40,6 +42,91 @@ _PROGRESS_PREFIXES = (
     "time=",
 )
 _BANNER_PREFIXES = ("ffmpeg version", "built with", "configuration:", "lib")
+_OUT_SUMMARY_RE = re.compile(r"^\[out#\d+")
+_ERROR_KEYWORDS = (
+    "error",
+    "input/output",
+    "no space",
+    "permission denied",
+    "read-only",
+    "corrupt",
+    "invalid data",
+    "broken pipe",
+    "stale",
+    "timed out",
+    "connection",
+    "host is down",
+    "cannot open",
+    "unable to",
+    "could not",
+    "failed",
+)
+_PERMANENT_ERROR_KEYWORDS = (
+    "no space left",
+    "permission denied",
+    "read-only file system",
+)
+_TRANSIENT_IO_KEYWORDS = (
+    "input/output error",
+    "resource temporarily unavailable",
+    "timed out",
+    "stale file handle",
+    "stale nfs",
+    "host is down",
+    "broken pipe",
+    "connection reset",
+    "network is down",
+    "network unreachable",
+)
+_TRANSIENT_ERRNOS = frozenset(
+    err
+    for err in (
+        errno.EIO,
+        errno.ETIMEDOUT,
+        errno.ESTALE,
+        getattr(errno, "EHOSTDOWN", None),
+        errno.ECONNRESET,
+        errno.ENETDOWN,
+        errno.ENETUNREACH,
+    )
+    if err is not None
+)
+
+MAX_IO_RETRIES = 2
+IO_RETRY_BASE_DELAY_SECONDS = 3.0
+
+
+def _extract_ffmpeg_error(lines: Sequence[str]) -> Optional[str]:
+    """Pick the most informative ffmpeg error line, ignoring muxer summaries."""
+    candidates: list[str] = []
+    for raw in lines:
+        ln = raw.strip()
+        if not ln:
+            continue
+        if ln.lower() == "conversion failed!":
+            continue
+        if _OUT_SUMMARY_RE.match(ln) or "muxing overhead:" in ln.lower():
+            continue
+        candidates.append(ln)
+
+    if not candidates:
+        return None
+    for ln in reversed(candidates):
+        lower = ln.lower()
+        if any(kw in lower for kw in _ERROR_KEYWORDS):
+            return ln[:197] + "..." if len(ln) > 200 else ln
+    last = candidates[-1]
+    return last[:197] + "..." if len(last) > 200 else last
+
+
+def _is_transient_io_error(returncode: int, error_detail: Optional[str]) -> bool:
+    """Return True for retryable SMB/network I/O failures (e.g. exit 251 / EIO)."""
+    lower = (error_detail or "").lower()
+    if any(kw in lower for kw in _PERMANENT_ERROR_KEYWORDS):
+        return False
+    if returncode in (251, -5):
+        return True
+    return any(kw in lower for kw in _TRANSIENT_IO_KEYWORDS)
 
 
 class QueueWorker:
@@ -147,11 +234,10 @@ class QueueWorker:
                 output_path = os.path.join(task.local_cwd, f"converted_{base_name}.mkv")
             else:
                 output_path = resolve_output_path(media_file, output_mode)
-            staging_output = resolve_staging_path(output_path)
-
-            estimated_size_mb = MediaConverter.estimate_output_size(media_file, task.convert_audio) / 1024 / 1024
-
-            error_lines: collections.deque[str] = collections.deque(maxlen=10)
+            estimated_size_mb = (
+                MediaConverter.estimate_output_size(media_file, task.convert_audio) / 1024 / 1024
+            )
+            error_lines: collections.deque[str] = collections.deque(maxlen=40)
 
             def _on_attempt_start(_overrides, _cmd, label):
                 error_lines.clear()
@@ -169,43 +255,94 @@ class QueueWorker:
                     stripped
                     and not stripped.startswith(_PROGRESS_PREFIXES)
                     and not stripped.startswith(_BANNER_PREFIXES)
-                    and stripped.lower() != "conversion failed!"
                 ):
                     error_lines.append(stripped)
 
-            success, returncode, last_cmd, cancelled = MediaConverter.run_with_fallback(
-                media_file,
-                staging_output,
-                convert_audio=task.convert_audio,
-                is_cancelled=self._stop_event.is_set,
-                on_attempt_start=_on_attempt_start,
-                on_process_started=_on_process_started,
-                on_line=_on_output_line,
-            )
-
-            if cancelled:
-                self.qm.update_task_status(task.id, "pending")
-                return
-
-            if success:
-                self._finalizing.set()
+            max_attempts = MAX_IO_RETRIES + 1
+            for attempt in range(1, max_attempts + 1):
+                error_lines.clear()
+                self.current_process = None
                 try:
-                    atomic_finalize(staging_output, output_path, output_mode)
-                finally:
-                    self._finalizing.clear()
-                save_command(last_cmd, media_file.path, output_path)
-                task.status = "completed"
-                self.qm.update_task_status(task.id, "completed")
-                completed_callback = self.on_task_completed
-            else:
+                    staging_output = resolve_staging_path(output_path)
+                    success, returncode, last_cmd, cancelled = MediaConverter.run_with_fallback(
+                        media_file,
+                        staging_output,
+                        convert_audio=task.convert_audio,
+                        is_cancelled=self._stop_event.is_set,
+                        on_attempt_start=_on_attempt_start,
+                        on_process_started=_on_process_started,
+                        on_line=_on_output_line,
+                    )
+                except OSError as io_err:
+                    is_retryable_os = io_err.errno in _TRANSIENT_ERRNOS
+                    if is_retryable_os and attempt < max_attempts and not self._stop_event.is_set():
+                        delay = IO_RETRY_BASE_DELAY_SECONDS * attempt
+                        self.status_line = (
+                            f"Transient I/O error ({io_err}); "
+                            f"retrying ({attempt}/{MAX_IO_RETRIES}) in {int(delay)}s..."
+                        )
+                        logger.warning(
+                            "Task %s hit transient OSError on attempt %d/%d (%s); retrying in %.1fs",
+                            task.id,
+                            attempt,
+                            max_attempts,
+                            io_err,
+                            delay,
+                        )
+                        if self._stop_event.wait(delay):
+                            self.qm.update_task_status(task.id, "pending")
+                            return
+                        continue
+                    raise
+
+                if cancelled:
+                    self.qm.update_task_status(task.id, "pending")
+                    return
+
+                if success:
+                    self._finalizing.set()
+                    try:
+                        atomic_finalize(staging_output, output_path, output_mode)
+                    finally:
+                        self._finalizing.clear()
+                    save_command(last_cmd, media_file.path, output_path)
+                    task.status = "completed"
+                    self.qm.update_task_status(task.id, "completed")
+                    completed_callback = self.on_task_completed
+                    break
+
+                detail = _extract_ffmpeg_error(list(error_lines))
+                if (
+                    attempt < max_attempts
+                    and _is_transient_io_error(returncode, detail)
+                    and not self._stop_event.is_set()
+                ):
+                    delay = IO_RETRY_BASE_DELAY_SECONDS * attempt
+                    self.status_line = (
+                        f"Transient I/O error (rc={returncode}); "
+                        f"retrying ({attempt}/{MAX_IO_RETRIES}) in {int(delay)}s..."
+                    )
+                    logger.warning(
+                        "Task %s failed with transient error (rc=%s, %s) on attempt %d/%d; retrying in %.1fs",
+                        task.id,
+                        returncode,
+                        detail,
+                        attempt,
+                        max_attempts,
+                        delay,
+                    )
+                    if self._stop_event.wait(delay):
+                        self.qm.update_task_status(task.id, "pending")
+                        return
+                    continue
+
                 task.status = "failed"
-                err_msg = f"Process exited with code {returncode}"
-                if error_lines:
-                    detail = error_lines[-1]
-                    if len(detail) > 200:
-                        detail = detail[:197] + "..."
+                attempt_note = f" (after {attempt} attempts)" if attempt > 1 else ""
+                err_msg = f"Process exited with code {returncode}{attempt_note}"
+                if detail:
                     err_msg = f"{err_msg}: {detail}"
                 self.qm.update_task_status(task.id, "failed", err_msg)
+                break
 
         except KeyboardInterrupt:
             task.status = "pending"
