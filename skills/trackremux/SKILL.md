@@ -80,7 +80,7 @@ agent or script.
    - `--keep` **auto-keeps video tracks** unless you also pass `--strict-keep`
      or explicitly list the video stream in `--drop`.
    - **Order of operations** inside `remux`:
-     1. Discover external tracks (`--include-external`, optional `--enable-external`)
+     1. Discover external tracks (`--include-external`; `--enable-external` implies it and enables them)
         and import donor tracks (`--donor ...` on single-file remux).
      2. Apply `--set-lang` (updates language rules) and `--set-title`
         (updates commentary/description/SDH classifiers and output title metadata).
@@ -163,6 +163,9 @@ trackremux cleanup /path/to/library --json    # remove leftover .trackremux_tras
 - Confirm with the user before running `remux --mode overwrite` or `cleanup` on
   a production media library.
 - Always use `--json` (or `--format json`) when parsing output programmatically.
+  Errors under `--json` are structured: `{"error": {"message": ..., "type": ...}}`
+  on stdout with a non-zero exit code. Use `--` before a path named like a
+  subcommand (e.g. `trackremux -- scan`).
 - Remember `--convert-audio` transcodes HD audio (`dts`, `dts-hd`, `truehd`,
   `flac`, `pcm_*`) through the EAC3/AC3 fallback chain without re-encoding
   video.
