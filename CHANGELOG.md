@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- **Queue Integrity** (`#48`, `#59`): `add_task()` now deduplicates pending/running files under the interprocess lock (returning the existing task) instead of relying on a racy caller-side check; owner-liveness fails closed when `ps` output is unavailable and process identity matching is token/executable-based instead of substring-based, so a live task is not stolen and its `ffmpeg` is not killed; queue save failures retry and then raise `QueueSaveError` instead of being swallowed (a finalized task whose completion could not be persisted is surfaced, not marked failed or silently re-run); explicit `queue run` claims pending tasks enqueued by another live process; worker stop no longer leaves a just-started `ffmpeg` orphaned; and a single malformed `queue.json` entry is quarantined to `queue.json.quarantine.json` per-entry instead of discarding the whole queue.
+
 ## [0.15.8] - 2026-12-20
 
 ### Fixed

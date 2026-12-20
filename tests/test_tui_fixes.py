@@ -345,7 +345,14 @@ class TUIFixesTests(unittest.TestCase):
         t2 = qm.add_task(m2, OutputMode.LOCAL, True)  # no HD audio -> COPY, not AC3
         qm.update_task_status(t1.id, "failed", "disk offline")
 
-        t3 = qm.add_task(m2, OutputMode.REMOTE, False)
+        # A third, distinct file: re-adding m2 while t2 is pending is now
+        # deduplicated by add_task (#48) and would return t2.
+        import copy
+
+        m3 = copy.deepcopy(m2)
+        m3.path = os.path.join(self.tmpdir, "Dune2.mkv")
+        m3.filename = "Dune2.mkv"
+        t3 = qm.add_task(m3, OutputMode.REMOTE, False)
         drawn: list[tuple[int, int, str]] = []
 
         class RecordingScr(_TinyStdscr):

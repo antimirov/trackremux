@@ -2,6 +2,7 @@ import dataclasses
 import json
 import logging
 import os
+import shlex
 import signal
 import subprocess
 import tempfile
@@ -24,6 +25,88 @@ logger = logging.getLogger(__name__)
 
 _TRACK_FIELDS = {f.name for f in dataclasses.fields(Track)}
 _MEDIA_FIELDS = {f.name for f in dataclasses.fields(MediaFile)} - {"tracks"}
+_TASK_STATUSES = ("pending", "running", "completed", "failed")
+_SAVE_ATTEMPTS = 3
+
+
+class QueueSaveError(OSError):
+    """Raised when queue state could not be persisted to disk.
+
+    Callers must not treat the operation as done: an unpersisted claim can
+    double-process a file and an unpersisted completion can re-run (and
+    overwrite) an already-finalized output.
+    """
+
+
+def _remove_temp_file(path: Optional[str]) -> None:
+    """Best-effort removal of a leftover temp file (None-safe)."""
+    if path and os.path.exists(path):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def _command_tokens(cmd: str) -> List[str]:
+    try:
+        return shlex.split(cmd)
+    except ValueError:
+        return cmd.split()
+
+
+def _token_basename(token: str) -> str:
+    return os.path.basename(token.strip("'\"").rstrip(","))
+
+
+def _is_trackremux_command(cmd: str) -> bool:
+    """True only for an actual trackremux invocation, not a substring match.
+
+    Accepts the console script (``trackremux ...``), ``python -m trackremux``
+    and ``python /path/to/trackremux.py`` / ``.../trackremux/__main__.py``.
+    Rejects e.g. ``vim trackremux-notes.txt`` or a script that merely lives
+    under a directory whose name contains "trackremux".
+    """
+    tokens = _command_tokens(cmd)
+    for i, token in enumerate(tokens):
+        cleaned = token.strip("'\"")
+        base = _token_basename(token)
+        # Only an executable position counts: first token, or right after an
+        # interpreter/launcher (`python .../trackremux`, `uv run trackremux`,
+        # `env X=1 trackremux`). `grep trackremux file` must not match.
+        prev = _token_basename(tokens[i - 1]) if i > 0 else ""
+        executable_position = (
+            i == 0
+            or prev.startswith("python")
+            or prev in ("-m", "run", "env", "exec", "nohup", "sudo")
+            or "=" in prev
+        )
+        if not executable_position:
+            continue
+        if base in ("trackremux", "trackremux.py", "trackremux.exe"):
+            return True
+        # `python -m trackremux[.cli]`: bare module name, no path, no file ext.
+        if prev == "-m" and "/" not in cleaned and (
+            cleaned == "trackremux"
+            or (
+                cleaned.startswith("trackremux.")
+                and not cleaned.endswith((".txt", ".md", ".json", ".log", ".mkv", ".srt"))
+            )
+        ):
+            return True
+        parts = cleaned.split("/")
+        if len(parts) >= 2 and parts[-2] == "trackremux" and parts[-1] == "__main__.py":
+            return True
+    return False
+
+
+def _is_ffmpeg_command(cmd: str) -> bool:
+    """True only when the executable itself is ffmpeg (first token)."""
+    tokens = _command_tokens(cmd)
+    if not tokens:
+        return False
+    return _token_basename(tokens[0]) in ("ffmpeg", "ffmpeg.exe")
+
+
 _ACTIVE_TASK_LOCK = threading.Lock()
 _ACTIVE_TASK_IDS: set[str] = set()
 
@@ -101,8 +184,43 @@ class QueuedTask:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "QueuedTask":
+        """Build a task from persisted JSON, rejecting malformed entries.
+
+        Raises ValueError with the reason so the loader can quarantine just
+        this entry instead of discarding the whole queue. Unknown fields are
+        still ignored for forward compatibility.
+        """
+        if not isinstance(data, dict):
+            raise ValueError(f"queue entry must be an object, got {type(data).__name__}")
         known = {f.name for f in dataclasses.fields(cls)}
         filtered = {k: v for k, v in data.items() if k in known}
+
+        task_id = filtered.get("id")
+        if not isinstance(task_id, str) or not task_id:
+            raise ValueError("queue entry has no valid 'id'")
+        media = filtered.get("media_file_dict")
+        if not isinstance(media, dict):
+            raise ValueError(f"task {task_id}: 'media_file_dict' must be an object")
+        if not isinstance(media.get("path"), str) or not media["path"]:
+            raise ValueError(f"task {task_id}: media path missing or not a string")
+        tracks = media.get("tracks", [])
+        if not isinstance(tracks, list) or not all(isinstance(t, dict) for t in tracks):
+            raise ValueError(f"task {task_id}: media 'tracks' must be a list of objects")
+        if filtered.get("output_mode") not in {m.value for m in OutputMode}:
+            raise ValueError(f"task {task_id}: invalid output_mode {filtered.get('output_mode')!r}")
+        if not isinstance(filtered.get("convert_audio"), bool):
+            raise ValueError(f"task {task_id}: 'convert_audio' must be a boolean")
+        status = filtered.get("status", "pending")
+        if status not in _TASK_STATUSES:
+            raise ValueError(f"task {task_id}: invalid status {status!r}")
+        for pid_field in ("owner_pid", "ffmpeg_pid"):
+            pid = filtered.get(pid_field)
+            if pid is not None and (not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0):
+                raise ValueError(f"task {task_id}: '{pid_field}' must be a positive int or null")
+        for str_field in ("added_at", "error_message", "output_path", "batch_dir", "local_cwd"):
+            value = filtered.get(str_field)
+            if value is not None and not isinstance(value, str):
+                raise ValueError(f"task {task_id}: '{str_field}' must be a string or null")
         return cls(**filtered)
 
 
@@ -160,11 +278,43 @@ class QueueManager:
                 data = json.load(f)
             if not isinstance(data, list):
                 raise ValueError("queue.json root must be a JSON list")
-            self._tasks = [QueuedTask.from_dict(t) for t in data]
+            tasks: List[QueuedTask] = []
+            quarantined: List[tuple[Any, str]] = []
+            seen_ids: set[str] = set()
+            for entry in data:
+                try:
+                    task = QueuedTask.from_dict(entry)
+                except ValueError as entry_err:
+                    quarantined.append((entry, str(entry_err)))
+                    continue
+                if task.id in seen_ids:
+                    quarantined.append((entry, f"duplicate task id {task.id}"))
+                    continue
+                seen_ids.add(task.id)
+                tasks.append(task)
+            self._tasks = tasks
             self._last_mtime_ns = st.st_mtime_ns
             self._last_size = st.st_size
             self._last_ino = st.st_ino
             self._load_failed = False
+            if quarantined:
+                # One malformed entry must not take the whole queue with it:
+                # park the bad entries in a sidecar and rewrite queue.json
+                # without them, keeping every valid task.
+                logger.error(
+                    "Quarantining %d malformed queue entr%s; %d valid task(s) kept",
+                    len(quarantined),
+                    "y" if len(quarantined) == 1 else "ies",
+                    len(tasks),
+                )
+                self._quarantine_entries(quarantined)
+                try:
+                    self._save_unlocked()
+                except QueueSaveError as save_err:
+                    logger.error(
+                        "Could not rewrite queue file without quarantined entries: %s",
+                        save_err,
+                    )
         except Exception as e:
             logger.error(f"Failed to load queue file: {e}")
             backup_path = f"{self.queue_file_path}.corrupt.{int(time.time())}.{os.getpid()}"
@@ -183,43 +333,121 @@ class QueueManager:
                 self._tasks = []
                 self._load_failed = True
 
-    def _save_unlocked(self):
-        if self._load_failed:
-            logger.error("Refusing to overwrite unreadable queue file %s", self.queue_file_path)
-            return
-        temp_path = None
+    def _quarantine_entries(self, quarantined: List[tuple[Any, str]]) -> None:
+        """Append malformed raw entries to a sidecar file for inspection.
+
+        Deduplicated by entry content so repeated loads (before the cleaned
+        queue file could be rewritten) do not grow the sidecar forever.
+        Best-effort: failures are logged, never raised into the load path.
+        """
+        sidecar_path = self.queue_file_path + ".quarantine.json"
         try:
-            parent = os.path.dirname(os.path.abspath(self.queue_file_path))
-            os.makedirs(parent, exist_ok=True)
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                dir=parent,
-                prefix=".queue_",
-                suffix=".tmp",
-                delete=False,
-            ) as tmp:
-                temp_path = tmp.name
-                json.dump([t.to_dict() for t in self._tasks], tmp, indent=2)
-                tmp.flush()
-                os.fsync(tmp.fileno())
-            os.replace(temp_path, self.queue_file_path)
-            temp_path = None
-            try:
-                st = os.stat(self.queue_file_path)
-                self._last_mtime_ns = st.st_mtime_ns
-                self._last_size = st.st_size
-                self._last_ino = st.st_ino
-            except OSError:
-                pass
-        except Exception as e:
-            logger.error(f"Failed to save queue file: {e}")
-        finally:
-            if temp_path and os.path.exists(temp_path):
+            existing: List[Any] = []
+            if os.path.exists(sidecar_path):
                 try:
-                    os.remove(temp_path)
+                    with open(sidecar_path, "r", encoding="utf-8") as fh:
+                        loaded = json.load(fh)
+                    if isinstance(loaded, list):
+                        existing = loaded
+                except (OSError, ValueError):
+                    existing = []
+
+            def _key(raw: Any) -> str:
+                return json.dumps(raw, sort_keys=True, default=str)
+
+            known_keys = {
+                _key(item.get("entry")) for item in existing if isinstance(item, dict)
+            }
+            new_items = [
+                {
+                    "quarantined_at": datetime.now().isoformat(),
+                    "error": error,
+                    "entry": raw,
+                }
+                for raw, error in quarantined
+                if _key(raw) not in known_keys
+            ]
+            if not new_items:
+                return
+            parent = os.path.dirname(os.path.abspath(sidecar_path))
+            os.makedirs(parent, exist_ok=True)
+            temp_path: Optional[str] = None
+            try:
+                fd, temp_path = tempfile.mkstemp(
+                    dir=parent, prefix=".queue_quarantine_", suffix=".tmp"
+                )
+                with os.fdopen(fd, "w", encoding="utf-8") as tmp:
+                    json.dump(existing + new_items, tmp, indent=2, default=str)
+                    tmp.flush()
+                    os.fsync(tmp.fileno())
+                os.replace(temp_path, sidecar_path)
+                temp_path = None
+            finally:
+                _remove_temp_file(temp_path)
+            logger.warning(
+                "Moved %d malformed queue entr%s to %s",
+                len(new_items),
+                "y" if len(new_items) == 1 else "ies",
+                sidecar_path,
+            )
+        except Exception as e:
+            logger.error(f"Failed to quarantine malformed queue entries: {e}")
+
+    def _save_unlocked(self):
+        """Persist tasks atomically; raise QueueSaveError on failure.
+
+        Retries a few times for transient I/O hiccups, then propagates —
+        silently swallowing a failed save lets an unpersisted claim
+        double-process a file or an unpersisted completion re-run over an
+        already-finalized output.
+        """
+        if self._load_failed:
+            raise QueueSaveError(
+                f"Refusing to overwrite unreadable queue file {self.queue_file_path}"
+            )
+        last_err: Optional[Exception] = None
+        for attempt in range(1, _SAVE_ATTEMPTS + 1):
+            temp_path: Optional[str] = None
+            try:
+                parent = os.path.dirname(os.path.abspath(self.queue_file_path))
+                os.makedirs(parent, exist_ok=True)
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    encoding="utf-8",
+                    dir=parent,
+                    prefix=".queue_",
+                    suffix=".tmp",
+                    delete=False,
+                ) as tmp:
+                    temp_path = tmp.name
+                    json.dump([t.to_dict() for t in self._tasks], tmp, indent=2)
+                    tmp.flush()
+                    os.fsync(tmp.fileno())
+                os.replace(temp_path, self.queue_file_path)
+                temp_path = None
+                try:
+                    st = os.stat(self.queue_file_path)
+                    self._last_mtime_ns = st.st_mtime_ns
+                    self._last_size = st.st_size
+                    self._last_ino = st.st_ino
                 except OSError:
                     pass
+                return
+            except Exception as e:
+                last_err = e
+                logger.error(
+                    "Failed to save queue file (attempt %d/%d): %s",
+                    attempt,
+                    _SAVE_ATTEMPTS,
+                    e,
+                )
+                if attempt < _SAVE_ATTEMPTS:
+                    time.sleep(0.1 * attempt)
+            finally:
+                _remove_temp_file(temp_path)
+        raise QueueSaveError(
+            f"Failed to save queue file {self.queue_file_path}: {last_err}"
+        ) from last_err
 
     def load(self):
         """Load the queue from disk."""
@@ -258,9 +486,31 @@ class QueueManager:
         batch_dir: Optional[str] = None,
         local_cwd: Optional[str] = None,
     ) -> QueuedTask:
-        """Add a new task to the queue."""
+        """Add a new task to the queue, deduplicating pending/running files.
+
+        The dedup check runs here, under the interprocess lock and against
+        freshly loaded state — a caller-side has_pending_task() check alone
+        races with other processes and can queue (and process) the same
+        file twice. If the file is already pending/running, the existing
+        task is returned instead of creating a duplicate.
+        """
         with self.lock, self._interprocess_lock():
             self._load_unlocked()
+            new_path = os.path.normpath(os.path.abspath(media_file.path))
+            for existing in self._tasks:
+                if existing.status not in ("pending", "running"):
+                    continue
+                existing_path = existing.media_file_dict.get("path")
+                if isinstance(existing_path, str) and os.path.normpath(
+                    os.path.abspath(existing_path)
+                ) == new_path:
+                    logger.info(
+                        "File already queued as task %s (%s); not duplicating: %s",
+                        existing.id,
+                        existing.status,
+                        media_file.path,
+                    )
+                    return existing
             task = QueuedTask.create(
                 media_file,
                 output_mode,
@@ -282,15 +532,33 @@ class QueueManager:
             return list(self._tasks)
 
     def has_pending_task(self, path: str) -> bool:
-        """Check if a file is already in the queue (pending or running)."""
+        """Check if a file is already in the queue (pending or running).
+
+        Advisory only (add_task re-checks under the lock); reloads first if
+        another process changed the queue file.
+        """
+        self.reload_if_changed()
+        norm_path = os.path.normpath(os.path.abspath(path))
         with self.lock:
             for t in self._tasks:
-                if t.media_file_dict.get('path') == path and t.status in ("pending", "running"):
+                existing_path = t.media_file_dict.get("path")
+                if (
+                    isinstance(existing_path, str)
+                    and os.path.normpath(os.path.abspath(existing_path)) == norm_path
+                    and t.status in ("pending", "running")
+                ):
                     return True
             return False
 
-    def get_next_pending(self) -> Optional[QueuedTask]:
-        """Atomically claim and return the next pending or abandoned task as 'running'."""
+    def get_next_pending(self, *, claim_any_pending: bool = False) -> Optional[QueuedTask]:
+        """Atomically claim and return the next pending or abandoned task as 'running'.
+
+        Pending tasks owned by another live process are normally left for
+        that process's worker. With claim_any_pending=True (explicit
+        `queue run`), they are claimed too — the claim itself is atomic
+        under the interprocess lock, so the other worker cannot also take
+        the task. Running tasks are only reclaimed from a dead owner.
+        """
         with self.lock, self._interprocess_lock():
             self._load_unlocked()
             my_pid = os.getpid()
@@ -313,7 +581,8 @@ class QueueManager:
 
                     if t.status == "pending":
                         if (
-                            t.owner_pid is None
+                            claim_any_pending
+                            or t.owner_pid is None
                             or t.owner_pid == my_pid
                             or not self._is_owner_alive(t.owner_pid)
                         ):
@@ -325,13 +594,22 @@ class QueueManager:
             return None
 
     def _is_pid_running(self, pid: int) -> bool:
-        """Check if a positive process ID is currently alive."""
-        if not isinstance(pid, int) or pid <= 0:
+        """Check if a positive process ID is currently alive.
+
+        Only ProcessLookupError proves death. PermissionError means the
+        process exists (owned by someone else); any other error is unknown
+        and must not be read as "dead" by callers deciding to steal a task.
+        """
+        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
             return False
         try:
             os.kill(pid, 0)
-        except OSError:
+        except ProcessLookupError:
             return False
+        except PermissionError:
+            return True
+        except OSError:
+            return True
         return True
 
     def _get_process_command(self, pid: int) -> Optional[str]:
@@ -350,11 +628,15 @@ class QueueManager:
             return None
 
     def _is_ffmpeg_pid(self, pid: int) -> bool:
-        """Return True only when pid > 0 is an active ffmpeg process."""
+        """Return True only when pid > 0 is verifiably an ffmpeg process.
+
+        Unknown command line => False: never signal a process we cannot
+        identify as ffmpeg.
+        """
         if not self._is_pid_running(pid):
             return False
         cmd = self._get_process_command(pid)
-        return cmd is not None and "ffmpeg" in cmd
+        return cmd is not None and _is_ffmpeg_command(cmd)
 
     def _terminate_ffmpeg_pid(self, pid: int, task_id: str) -> None:
         """Safely terminate an orphaned ffmpeg process (never unrelated PIDs)."""
@@ -376,17 +658,31 @@ class QueueManager:
                 pass
 
     def _is_owner_alive(self, pid: int) -> bool:
-        """Check if the owner process is still alive and is a trackremux process."""
-        if not isinstance(pid, int) or pid <= 0:
+        """Check if the owner process is still alive and is a trackremux process.
+
+        Fails closed: if the process exists but its command line cannot be
+        determined (ps missing/timing out/empty output), the owner is
+        treated as alive. Returning False there would let another process
+        steal a live task and kill its ffmpeg. The cost of failing closed
+        is only that a genuinely stale task waits until ps works again.
+        A command line that is known and is not trackremux (PID reuse)
+        still counts as dead.
+        """
+        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
             return False
         if pid == os.getpid():
             return True
         if not self._is_pid_running(pid):
             return False
         cmd = self._get_process_command(pid)
-        if cmd is None:
-            return False
-        return "trackremux" in cmd
+        if not cmd:
+            logger.warning(
+                "Cannot determine command line of owner pid %d; "
+                "assuming it is still alive and not stealing its task",
+                pid,
+            )
+            return True
+        return _is_trackremux_command(cmd)
 
     def clean_stale_tasks(self):
         """Reset any tasks marked as running that belong to dead or non-trackremux processes,
@@ -406,16 +702,30 @@ class QueueManager:
                         t.ffmpeg_pid = None
                         changed = True
             if changed:
-                self._save_unlocked()
+                try:
+                    self._save_unlocked()
+                except QueueSaveError as e:
+                    # Best-effort housekeeping (also runs from __init__):
+                    # log loudly instead of preventing startup. The reset
+                    # simply is not persisted and will be retried later;
+                    # no task is claimed or completed on this basis.
+                    logger.error(f"Failed to persist stale-task cleanup: {e}")
 
     def set_task_ffmpeg_pid(self, task_id: str, ffmpeg_pid: Optional[int]) -> None:
-        """Persist the active ffmpeg PID for a running task safely under locks."""
+        """Persist the active ffmpeg PID for a running task safely under locks.
+
+        Best-effort metadata: a save failure is logged, not raised, so it
+        cannot abort a conversion that has just started.
+        """
         with self.lock, self._interprocess_lock():
             self._load_unlocked()
             for t in self._tasks:
                 if t.id == task_id and t.status == "running":
                     t.ffmpeg_pid = ffmpeg_pid
-                    self._save_unlocked()
+                    try:
+                        self._save_unlocked()
+                    except QueueSaveError as e:
+                        logger.error(f"Failed to persist ffmpeg pid for task {task_id}: {e}")
                     return
 
     def retry_failed_tasks(self) -> int:

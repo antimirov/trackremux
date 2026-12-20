@@ -11,6 +11,7 @@ from trackremux.core.models import MediaFile, OutputMode, Track
 from trackremux.core.queue import (
     QueuedTask,
     QueueManager,
+    QueueSaveError,
     register_active_task,
     unregister_active_task,
 )
@@ -366,6 +367,211 @@ class QueueSafetyTests(unittest.TestCase):
             [t.id for t in qm.get_tasks()],
             [t_comp.id, t_p1.id, t_run.id, t_p2.id, t_p3.id],
         )
+
+
+class QueueIntegrity48Tests(unittest.TestCase):
+    """Issue #48 (queue integrity) + queue-entry slice of #59."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="trackremux_q48_")
+        self.qpath = os.path.join(self.tmpdir, "queue.json")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_add_task_dedups_pending_and_running_same_file(self):
+        qm = QueueManager(queue_file_path=self.qpath)
+        src = os.path.join(self.tmpdir, "a.mkv")
+        t1 = qm.add_task(_make_media(src), OutputMode.LOCAL, False)
+        # Same file again (even via a non-normalized path) must not duplicate.
+        t2 = qm.add_task(
+            _make_media(os.path.join(self.tmpdir, ".", "a.mkv")), OutputMode.REMOTE, True
+        )
+        self.assertEqual(t2.id, t1.id)
+        self.assertEqual(len(qm.get_tasks()), 1)
+
+        claimed = qm.get_next_pending()
+        assert claimed is not None
+        t3 = qm.add_task(_make_media(src), OutputMode.LOCAL, False)
+        self.assertEqual(t3.id, t1.id)
+        self.assertEqual(len(qm.get_tasks()), 1)
+
+        # Once completed, the same file may be queued again.
+        qm.update_task_status(t1.id, "completed")
+        t4 = qm.add_task(_make_media(src), OutputMode.LOCAL, False)
+        self.assertNotEqual(t4.id, t1.id)
+        self.assertEqual(len(qm.get_tasks()), 2)
+
+    def test_owner_alive_fails_closed_on_unknown_ps(self):
+        qm = QueueManager(queue_file_path=self.qpath)
+        for unknown in (None, ""):
+            with (
+                mock.patch.object(qm, "_is_pid_running", return_value=True),
+                mock.patch.object(qm, "_get_process_command", return_value=unknown),
+            ):
+                self.assertTrue(qm._is_owner_alive(4242))
+                # ...but an unidentifiable process is never killed as ffmpeg.
+                self.assertFalse(qm._is_ffmpeg_pid(4242))
+
+    def test_process_identity_matching_is_not_substring(self):
+        qm = QueueManager(queue_file_path=self.qpath)
+        owner_cases = {
+            "trackremux": True,
+            "/usr/local/bin/trackremux queue run": True,
+            "python3 -m trackremux": True,
+            "python3 -m trackremux.cli queue run": True,
+            "python3 /home/u/trackremux/trackremux.py": True,
+            "python3 /home/u/repo/trackremux/__main__.py": True,
+            "vim trackremux-notes.txt": False,
+            "python3 /home/u/trackremux-backup/other.py": False,
+            "grep trackremux queue.json": False,
+            "python3 unrelated.py": False,
+        }
+        for cmd, expected in owner_cases.items():
+            with (
+                mock.patch.object(qm, "_is_pid_running", return_value=True),
+                mock.patch.object(qm, "_get_process_command", return_value=cmd),
+            ):
+                self.assertEqual(qm._is_owner_alive(4242), expected, cmd)
+
+        ffmpeg_cases = {
+            "ffmpeg -i in.mkv out.mkv": True,
+            "/usr/bin/ffmpeg -nostdin -i in.mkv": True,
+            "python3 ffmpeg_helper.py": False,
+            "grep ffmpeg worker.log": False,
+            "vim ffmpeg-notes.txt": False,
+        }
+        for cmd, expected in ffmpeg_cases.items():
+            with (
+                mock.patch.object(qm, "_is_pid_running", return_value=True),
+                mock.patch.object(qm, "_get_process_command", return_value=cmd),
+            ):
+                self.assertEqual(qm._is_ffmpeg_pid(4242), expected, cmd)
+
+    def test_running_task_not_stolen_when_ps_unknown(self):
+        qm = QueueManager(queue_file_path=self.qpath)
+        task = qm.add_task(_make_media(os.path.join(self.tmpdir, "a.mkv")), OutputMode.LOCAL, False)
+        claimed = qm.get_next_pending()
+        assert claimed is not None
+        # Pretend another live process owns it and ps cannot identify it.
+        with open(self.qpath, encoding="utf-8") as fh:
+            data = json.load(fh)
+        data[0]["owner_pid"] = 424242
+        with open(self.qpath, "w", encoding="utf-8") as fh:
+            json.dump(data, fh)
+
+        with (
+            mock.patch.object(qm, "_is_pid_running", return_value=True),
+            mock.patch.object(qm, "_get_process_command", return_value=None),
+            mock.patch("os.kill") as mock_kill,
+        ):
+            self.assertIsNone(qm.get_next_pending())
+            qm.clean_stale_tasks()
+            mock_kill.assert_not_called()
+        self.assertEqual(qm.get_tasks()[0].status, "running")
+        self.assertEqual(qm.get_tasks()[0].id, task.id)
+
+    def test_save_failure_propagates_instead_of_swallowing(self):
+        qm = QueueManager(queue_file_path=self.qpath)
+        src = os.path.join(self.tmpdir, "a.mkv")
+        with mock.patch("os.replace", side_effect=OSError("disk full")):
+            with self.assertRaises(QueueSaveError):
+                qm.add_task(_make_media(src), OutputMode.LOCAL, False)
+
+        task = qm.add_task(_make_media(src), OutputMode.LOCAL, False)
+        with mock.patch("os.replace", side_effect=OSError("disk full")):
+            with self.assertRaises(QueueSaveError):
+                qm.update_task_status(task.id, "completed")
+            with self.assertRaises(QueueSaveError):
+                qm.get_next_pending()
+
+    def test_worker_completed_save_failure_is_not_marked_failed(self):
+        src = os.path.join(self.tmpdir, "a.mkv")
+        out_file = os.path.join(self.tmpdir, "converted_a.mkv")
+        with open(src, "wb") as fh:
+            fh.write(b"x")
+        qm = QueueManager(queue_file_path=self.qpath)
+        task = qm.add_task(_make_media(src), OutputMode.LOCAL, False)
+        claimed = qm.get_next_pending()
+        assert claimed is not None
+        worker = QueueWorker(qm)
+        worker.on_task_completed = mock.Mock()
+
+        real_update = qm.update_task_status
+
+        def flaky_update(task_id, status, error_message=None):
+            if status == "completed":
+                raise QueueSaveError("disk full")
+            return real_update(task_id, status, error_message)
+
+        with (
+            mock.patch.object(qm, "update_task_status", side_effect=flaky_update),
+            mock.patch("trackremux.core.worker.resolve_output_path", return_value=out_file),
+            mock.patch(
+                "trackremux.core.worker.resolve_staging_path", return_value=out_file + ".tmp"
+            ),
+            mock.patch(
+                "trackremux.core.worker.MediaConverter.run_with_fallback",
+                return_value=(True, 0, ["ffmpeg"], False),
+            ),
+            mock.patch("trackremux.core.worker.atomic_finalize"),
+            mock.patch("trackremux.core.worker.save_command"),
+        ):
+            with self.assertRaises(QueueSaveError):
+                worker._process_task(claimed)
+        worker.on_task_completed.assert_not_called()
+        # On disk it remains running (not failed, not silently completed).
+        with open(self.qpath, encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh)[0]["status"], "running")
+        self.assertEqual(task.id, claimed.id)
+
+    def test_malformed_entry_quarantined_per_entry_not_whole_queue(self):
+        good = QueuedTask.create(
+            _make_media(os.path.join(self.tmpdir, "good.mkv")), OutputMode.LOCAL, False
+        ).to_dict()
+        bad_missing = {"id": "bad-1", "status": "pending"}
+        bad_status = dict(good, id="bad-2", status="exploded")
+        duplicate = dict(good)
+        with open(self.qpath, "w", encoding="utf-8") as fh:
+            json.dump([bad_missing, good, bad_status, duplicate, "not-an-object"], fh)
+
+        qm = QueueManager(queue_file_path=self.qpath)
+        tasks = qm.get_tasks()
+        self.assertEqual([t.id for t in tasks], [good["id"]])
+
+        sidecar = self.qpath + ".quarantine.json"
+        with open(sidecar, encoding="utf-8") as fh:
+            quarantined = json.load(fh)
+        self.assertEqual(len(quarantined), 4)
+        self.assertTrue(all(q["error"] for q in quarantined))
+
+        # queue.json was rewritten without the bad entries...
+        with open(self.qpath, encoding="utf-8") as fh:
+            self.assertEqual([t["id"] for t in json.load(fh)], [good["id"]])
+        # ...and reloading does not re-quarantine or lose the good task.
+        qm2 = QueueManager(queue_file_path=self.qpath)
+        self.assertEqual([t.id for t in qm2.get_tasks()], [good["id"]])
+        with open(sidecar, encoding="utf-8") as fh:
+            self.assertEqual(len(json.load(fh)), 4)
+
+    def test_claim_any_pending_takes_foreign_pending_task(self):
+        qm = QueueManager(queue_file_path=self.qpath)
+        task = qm.add_task(_make_media(os.path.join(self.tmpdir, "a.mkv")), OutputMode.LOCAL, False)
+        with open(self.qpath, encoding="utf-8") as fh:
+            data = json.load(fh)
+        data[0]["owner_pid"] = 424242  # enqueued by another live process
+        with open(self.qpath, "w", encoding="utf-8") as fh:
+            json.dump(data, fh)
+
+        with mock.patch.object(qm, "_is_owner_alive", return_value=True):
+            # Background worker respects the other process's ownership...
+            self.assertIsNone(qm.get_next_pending())
+            # ...but an explicit queue run claims it.
+            claimed = qm.get_next_pending(claim_any_pending=True)
+        assert claimed is not None
+        self.assertEqual(claimed.id, task.id)
+        self.assertEqual(claimed.status, "running")
+        self.assertEqual(claimed.owner_pid, os.getpid())
 
 
 if __name__ == "__main__":
