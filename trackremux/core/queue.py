@@ -2,8 +2,11 @@ import dataclasses
 import json
 import logging
 import os
+import signal
+import subprocess
 import tempfile
 import threading
+import time
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
@@ -21,6 +24,26 @@ logger = logging.getLogger(__name__)
 
 _TRACK_FIELDS = {f.name for f in dataclasses.fields(Track)}
 _MEDIA_FIELDS = {f.name for f in dataclasses.fields(MediaFile)} - {"tracks"}
+_ACTIVE_TASK_LOCK = threading.Lock()
+_ACTIVE_TASK_IDS: set[str] = set()
+
+
+def register_active_task(task_id: str) -> None:
+    """Mark a task ID as actively running inside this process."""
+    with _ACTIVE_TASK_LOCK:
+        _ACTIVE_TASK_IDS.add(task_id)
+
+
+def unregister_active_task(task_id: str) -> None:
+    """Clear a task ID once its in-process execution has finished."""
+    with _ACTIVE_TASK_LOCK:
+        _ACTIVE_TASK_IDS.discard(task_id)
+
+
+def is_task_active_in_process(task_id: str) -> bool:
+    """Return True if task_id is actively executing in this process."""
+    with _ACTIVE_TASK_LOCK:
+        return task_id in _ACTIVE_TASK_IDS
 
 
 @dataclass
@@ -63,7 +86,9 @@ class QueuedTask:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "QueuedTask":
-        return cls(**data)
+        known = {f.name for f in dataclasses.fields(cls)}
+        filtered = {k: v for k, v in data.items() if k in known}
+        return cls(**filtered)
 
 
 class QueueManager:
@@ -84,6 +109,8 @@ class QueueManager:
             self._lock_file_path = self.queue_file_path + ".lock"
             self._last_mtime_ns: Optional[int] = None
             self._last_size: Optional[int] = None
+            self._last_ino: Optional[int] = None
+            self._load_failed = False
             self._tasks: List[QueuedTask] = []
             self.load()
             self.clean_stale_tasks()
@@ -109,19 +136,42 @@ class QueueManager:
             self._tasks = []
             self._last_mtime_ns = None
             self._last_size = None
+            self._last_ino = None
+            self._load_failed = False
             return
         try:
             st = os.stat(self.queue_file_path)
             with open(self.queue_file_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
-                self._tasks = [QueuedTask.from_dict(t) for t in data]
+            if not isinstance(data, list):
+                raise ValueError("queue.json root must be a JSON list")
+            self._tasks = [QueuedTask.from_dict(t) for t in data]
             self._last_mtime_ns = st.st_mtime_ns
             self._last_size = st.st_size
+            self._last_ino = st.st_ino
+            self._load_failed = False
         except Exception as e:
             logger.error(f"Failed to load queue file: {e}")
-            self._tasks = []
+            backup_path = f"{self.queue_file_path}.corrupt.{int(time.time())}.{os.getpid()}"
+            try:
+                os.replace(self.queue_file_path, backup_path)
+                logger.warning(f"Moved corrupt queue file to {backup_path}")
+                self._tasks = []
+                self._last_mtime_ns = None
+                self._last_size = None
+                self._last_ino = None
+                self._load_failed = False
+            except OSError as rename_err:
+                logger.error(
+                    f"Could not back up corrupt queue file ({rename_err}); refusing overwrites"
+                )
+                self._tasks = []
+                self._load_failed = True
 
     def _save_unlocked(self):
+        if self._load_failed:
+            logger.error("Refusing to overwrite unreadable queue file %s", self.queue_file_path)
+            return
         temp_path = None
         try:
             parent = os.path.dirname(os.path.abspath(self.queue_file_path))
@@ -144,6 +194,7 @@ class QueueManager:
                 st = os.stat(self.queue_file_path)
                 self._last_mtime_ns = st.st_mtime_ns
                 self._last_size = st.st_size
+                self._last_ino = st.st_ino
             except OSError:
                 pass
         except Exception as e:
@@ -161,14 +212,19 @@ class QueueManager:
             self._load_unlocked()
 
     def reload_if_changed(self) -> bool:
-        """Reload queue.json only when its size or mtime_ns changed on disk."""
-        try:
-            st = os.stat(self.queue_file_path)
-            if st.st_mtime_ns == self._last_mtime_ns and st.st_size == self._last_size:
-                return False
-        except OSError:
-            if not self._tasks and self._last_mtime_ns is None:
-                return False
+        """Reload queue.json only when its inode, size, or mtime_ns changed on disk."""
+        with self.lock:
+            try:
+                st = os.stat(self.queue_file_path)
+                if (
+                    st.st_ino == self._last_ino
+                    and st.st_mtime_ns == self._last_mtime_ns
+                    and st.st_size == self._last_size
+                ):
+                    return False
+            except OSError:
+                if not self._tasks and self._last_mtime_ns is None:
+                    return False
         self.load()
         return True
 
@@ -203,82 +259,116 @@ class QueueManager:
             return False
 
     def get_next_pending(self) -> Optional[QueuedTask]:
-        """Get the next pending task, if any, that belongs to this instance or is abandoned."""
+        """Atomically claim and return the next pending or abandoned task as 'running'."""
         with self.lock, self._interprocess_lock():
             self._load_unlocked()
             my_pid = os.getpid()
             for t in self._tasks:
                 if t.status in ("pending", "running"):
-                    # If it's a running task but the owner process is dead,
-                    # we must have crashed or been force-quit.
-                    # Before adopting, kill the orphaned ffmpeg process if it exists.
-                    if t.status == "running" and t.owner_pid is not None and not self._is_owner_alive(t.owner_pid):
-                        if t.ffmpeg_pid is not None and self._is_pid_running(t.ffmpeg_pid):
-                            try:
-                                logger.info(f"Killing orphaned ffmpeg process {t.ffmpeg_pid} for task {t.id}")
-                                os.kill(t.ffmpeg_pid, 9)  # SIGKILL
-                            except OSError:
-                                pass
+                    if (
+                        t.status == "running"
+                        and not is_task_active_in_process(t.id)
+                        and t.owner_pid is not None
+                        and not self._is_owner_alive(t.owner_pid)
+                    ):
+                        if t.ffmpeg_pid is not None:
+                            self._terminate_ffmpeg_pid(t.ffmpeg_pid, t.id)
 
-                        t.status = "pending"
+                        t.status = "running"
                         t.owner_pid = my_pid
                         t.ffmpeg_pid = None
                         self._save_unlocked()
                         return t
 
                     if t.status == "pending":
-                        # Take task if:
-                        # 1. We own it
-                        # 2. It has no owner (legacy)
-                        # 3. The owner is dead
-                        if t.owner_pid is None or t.owner_pid == my_pid or not self._is_owner_alive(t.owner_pid):
-                            # If it's abandoned, we take ownership
-                            if t.owner_pid != my_pid:
-                                t.owner_pid = my_pid
-                                self._save_unlocked()
+                        if (
+                            t.owner_pid is None
+                            or t.owner_pid == my_pid
+                            or not self._is_owner_alive(t.owner_pid)
+                        ):
+                            t.status = "running"
+                            t.owner_pid = my_pid
+                            t.ffmpeg_pid = None
+                            self._save_unlocked()
                             return t
             return None
 
     def _is_pid_running(self, pid: int) -> bool:
-        """Check if a process is still running."""
+        """Check if a positive process ID is currently alive."""
+        if not isinstance(pid, int) or pid <= 0:
+            return False
         try:
             os.kill(pid, 0)
         except OSError:
             return False
         return True
 
+    def _get_process_command(self, pid: int) -> Optional[str]:
+        """Return the command line for a positive PID, or None if unavailable."""
+        if not isinstance(pid, int) or pid <= 0:
+            return None
+        try:
+            output = subprocess.check_output(
+                ["ps", "-p", str(pid), "-o", "command="],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=3.0,
+            )
+            return output.strip().lower()
+        except Exception:
+            return None
+
+    def _is_ffmpeg_pid(self, pid: int) -> bool:
+        """Return True only when pid > 0 is an active ffmpeg process."""
+        if not self._is_pid_running(pid):
+            return False
+        cmd = self._get_process_command(pid)
+        return cmd is not None and "ffmpeg" in cmd
+
+    def _terminate_ffmpeg_pid(self, pid: int, task_id: str) -> None:
+        """Safely terminate an orphaned ffmpeg process (never unrelated PIDs)."""
+        if not self._is_ffmpeg_pid(pid):
+            return
+        try:
+            logger.info(f"Terminating orphaned ffmpeg process {pid} for task {task_id}")
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            return
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and self._is_ffmpeg_pid(pid):
+            time.sleep(0.05)
+        if self._is_ffmpeg_pid(pid):
+            try:
+                logger.info(f"Force-killing orphaned ffmpeg process {pid} for task {task_id}")
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+
     def _is_owner_alive(self, pid: int) -> bool:
-        """Check if the owner process is still alive and is a Python/trackremux process."""
+        """Check if the owner process is still alive and is a trackremux process."""
+        if not isinstance(pid, int) or pid <= 0:
+            return False
         if pid == os.getpid():
             return True
-        import subprocess
-        try:
-            cmd = ["ps", "-p", str(pid), "-o", "command="]
-            output = subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL)
-            output_lower = output.lower()
-            return "python" in output_lower or "trackremux" in output_lower
-        except Exception:
-            # Fallback to standard process check
-            return self._is_pid_running(pid)
+        if not self._is_pid_running(pid):
+            return False
+        cmd = self._get_process_command(pid)
+        if cmd is None:
+            return False
+        return "trackremux" in cmd
 
     def clean_stale_tasks(self):
         """Reset any tasks marked as running that belong to dead or non-trackremux processes,
-        or that belong to our own PID from a previous launch on startup."""
+        or that belong to our own PID without an active in-process worker."""
         with self.lock, self._interprocess_lock():
             self._load_unlocked()
             my_pid = os.getpid()
             changed = False
             for t in self._tasks:
-                if t.status == "running":
-                    # On startup, we are not running any tasks, so if it has our PID, it's stale.
-                    # If it belongs to another PID, check if that PID is alive and is a trackremux process.
+                if t.status == "running" and not is_task_active_in_process(t.id):
                     if t.owner_pid is None or t.owner_pid == my_pid or not self._is_owner_alive(t.owner_pid):
-                        if t.ffmpeg_pid is not None and self._is_pid_running(t.ffmpeg_pid):
-                            try:
-                                logger.info(f"Killing orphaned ffmpeg process {t.ffmpeg_pid} for task {t.id}")
-                                os.kill(t.ffmpeg_pid, 9)
-                            except OSError:
-                                pass
+                        if t.ffmpeg_pid is not None:
+                            self._terminate_ffmpeg_pid(t.ffmpeg_pid, t.id)
                         logger.info(f"Resetting stale running task {t.id} to pending")
                         t.status = "pending"
                         t.owner_pid = None
@@ -288,14 +378,30 @@ class QueueManager:
                 self._save_unlocked()
 
     def set_task_ffmpeg_pid(self, task_id: str, ffmpeg_pid: Optional[int]) -> None:
-        """Persist the active ffmpeg PID for a task safely under locks."""
+        """Persist the active ffmpeg PID for a running task safely under locks."""
         with self.lock, self._interprocess_lock():
             self._load_unlocked()
             for t in self._tasks:
-                if t.id == task_id:
+                if t.id == task_id and t.status == "running":
                     t.ffmpeg_pid = ffmpeg_pid
                     self._save_unlocked()
                     return
+
+    def retry_failed_tasks(self) -> int:
+        """Atomically re-queue all failed tasks as pending and clear their errors."""
+        with self.lock, self._interprocess_lock():
+            self._load_unlocked()
+            requeued = 0
+            for t in self._tasks:
+                if t.status == "failed":
+                    t.status = "pending"
+                    t.error_message = None
+                    t.ffmpeg_pid = None
+                    t.owner_pid = None
+                    requeued += 1
+            if requeued:
+                self._save_unlocked()
+            return requeued
 
     def update_task_status(self, task_id: str, status: str, error_message: Optional[str] = None):
         """Update a task's status and optionally its error message."""
@@ -314,12 +420,21 @@ class QueueManager:
                     self._save_unlocked()
                     return
 
-    def remove_task(self, task_id: str):
-        """Remove a task from the queue."""
+    def remove_task(self, task_id: str, *, allow_prefix: bool = False) -> bool:
+        """Remove a non-running task by full ID (or unique prefix). Returns True if removed."""
         with self.lock, self._interprocess_lock():
             self._load_unlocked()
-            self._tasks = [t for t in self._tasks if t.id != task_id]
+            matches = [t for t in self._tasks if t.id == task_id]
+            if not matches and allow_prefix and task_id:
+                matches = [t for t in self._tasks if t.id.startswith(task_id)]
+            if len(matches) != 1:
+                return False
+            target = matches[0]
+            if target.status == "running":
+                return False
+            self._tasks = [t for t in self._tasks if t.id != target.id]
             self._save_unlocked()
+            return True
 
     def clear_completed(self):
         """Remove all completed and failed tasks."""
