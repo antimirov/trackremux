@@ -119,7 +119,7 @@ class MediaConverter:
             return len(input_files) - 1
 
         # 2. Build inputs part of the command.
-        cmd = ["ffmpeg", "-fflags", "+genpts", "-y"]
+        cmd = ["ffmpeg", "-nostdin", "-fflags", "+genpts", "-y"]
         # Pre-scan enabled tracks to register all necessary inputs.
         for track in media_file.tracks:
             if track.enabled and track.source_path:
@@ -138,6 +138,8 @@ class MediaConverter:
 
         # Track which audio output indices need transcoding
         dts_audio_indices: list = []  # output audio indices that are DTS
+        # mov_text subtitles cannot be stream-copied into Matroska; convert to SRT.
+        mov_text_subtitle_indices: list = []
 
         for track in media_file.tracks:
             if not track.enabled:
@@ -187,6 +189,8 @@ class MediaConverter:
                 cmd.extend([f"-metadata:s:a:{audio_idx}", f"trackremux_id={tr_id}"])
                 audio_idx += 1
             elif track.codec_type == "subtitle":
+                if track.codec_name.lower() in ("mov_text", "tx3g"):
+                    mov_text_subtitle_indices.append(subtitle_idx)
                 if track.language:
                     cmd.extend([f"-metadata:s:s:{subtitle_idx}", f"language={track.language}"])
 
@@ -210,6 +214,8 @@ class MediaConverter:
 
         # 4. Codec selection
         cmd.extend(["-c", "copy"])
+        for s_idx in mov_text_subtitle_indices:
+            cmd.extend([f"-c:s:{s_idx}", "srt"])
         for a_idx, track, fallback_title in dts_audio_indices:
             # Determine which codec attempt to use
             chain = MediaConverter.get_audio_fallback_chain(track)
@@ -326,6 +332,65 @@ class MediaConverter:
                 a_out_idx += 1
         return chains
 
+    # Failures where trying another audio codec cannot help: storage/network/
+    # permission problems must surface as themselves, not be masked by (or
+    # retried as) a codec fallback.
+    _NON_CODEC_FAILURE_MARKERS = (
+        "no space left",
+        "permission denied",
+        "read-only file system",
+        "input/output error",
+        "resource temporarily unavailable",
+        "stale file handle",
+        "stale nfs",
+        "host is down",
+        "broken pipe",
+        "connection reset",
+        "connection timed out",
+        "network is down",
+        "network unreachable",
+        "disk quota exceeded",
+        "file too large",
+        "no such file or directory",
+        "is a directory",
+    )
+
+    @staticmethod
+    def is_codec_fallback_worthy(returncode: int, output_lines) -> bool:
+        """True when an ffmpeg failure might be fixed by the next codec attempt.
+
+        I/O, permission, and capacity failures (including SMB EIO, rc 251/-5)
+        are never codec problems. Anything else (encoder/muxer rejection,
+        unknown failure) may advance the fallback chain.
+        """
+        if returncode in (251, -5):
+            return False
+        text = "\n".join(output_lines).lower()
+        return not any(marker in text for marker in MediaConverter._NON_CODEC_FAILURE_MARKERS)
+
+    @staticmethod
+    def track_warnings(media_file: MediaFile) -> list:
+        """Warnings for enabled tracks that cannot be carried into MKV as-is."""
+        warnings = []
+        for track in media_file.tracks:
+            if not track.enabled:
+                continue
+            if track.codec_type == "subtitle" and track.codec_name.lower() in (
+                "mov_text",
+                "tx3g",
+            ):
+                warnings.append(
+                    f"Subtitle track {track.index} ({track.codec_name}) cannot be "
+                    "stream-copied into MKV; it will be converted to SRT."
+                )
+            elif track.codec_type not in ("video", "audio", "subtitle"):
+                warnings.append(
+                    f"Track {track.index} ({track.codec_type}/{track.codec_name}) "
+                    "is not a video/audio/subtitle stream; it may not be carried "
+                    "into the MKV output."
+                )
+        return warnings
+
     @staticmethod
     def convert(
         media_file: MediaFile,
@@ -347,6 +412,7 @@ class MediaConverter:
 
         process = subprocess.Popen(
             cmd,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -446,10 +512,24 @@ class MediaConverter:
                 if on_process_started:
                     on_process_started(active_process)
 
+                attempt_lines: list[str] = []
+                max_out_time_us = 0.0
                 if active_process.stdout is not None:
                     for line in active_process.stdout:
                         if is_cancelled and is_cancelled():
                             break
+                        attempt_lines.append(line)
+                        if len(attempt_lines) > 200:
+                            attempt_lines = attempt_lines[-200:]
+                        stripped = line.strip()
+                        for prefix in ("out_time_us=", "out_time_ms="):
+                            if stripped.startswith(prefix):
+                                try:
+                                    max_out_time_us = max(
+                                        max_out_time_us, float(stripped[len(prefix):])
+                                    )
+                                except ValueError:
+                                    pass
                         if on_line:
                             on_line(line)
 
@@ -470,11 +550,43 @@ class MediaConverter:
                 active_process = None
 
                 if returncode == 0:
-                    if on_attempt_succeeded:
-                        on_attempt_succeeded(label)
-                    return True, 0, last_cmd, False
+                    # Defence in depth: rc=0 is not proof of a complete output
+                    # (e.g. ffmpeg stopped early). Never hand a missing, empty,
+                    # or obviously truncated staging file to finalize/overwrite.
+                    sanity_error = None
+                    try:
+                        staging_size = os.path.getsize(staging_path)
+                    except OSError:
+                        staging_size = 0
+                    if staging_size <= 0:
+                        sanity_error = "ffmpeg exited 0 but produced no output"
+                    elif (
+                        media_file.duration >= 30.0
+                        and max_out_time_us > 0
+                        and max_out_time_us / 1_000_000.0 < media_file.duration * 0.5
+                    ):
+                        sanity_error = (
+                            "ffmpeg exited 0 but output appears truncated "
+                            f"({max_out_time_us / 1_000_000.0:.1f}s of "
+                            f"{media_file.duration:.1f}s)"
+                        )
+                    if sanity_error is None:
+                        if on_attempt_succeeded:
+                            on_attempt_succeeded(label)
+                        return True, 0, last_cmd, False
+                    if on_line:
+                        on_line(f"Error: {sanity_error}; refusing to finalize.\n")
+                    if on_attempt_failed:
+                        on_attempt_failed(label, returncode, None)
+                    _cleanup_staging()
+                    return False, 1, last_cmd, False
 
                 advanced = False
+                if not MediaConverter.is_codec_fallback_worthy(returncode, attempt_lines):
+                    if on_attempt_failed:
+                        on_attempt_failed(label, returncode, None)
+                    _cleanup_staging()
+                    return False, returncode, last_cmd, False
                 next_labels: list[str] = []
                 for idx in list(chain_pos.keys()):
                     chain = chains[idx]

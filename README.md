@@ -44,7 +44,7 @@ Instead of wrestling with complex `ffmpeg` command-line arguments for every sing
 -   **Intelligent Output Management**:
     -   **Three Output Modes**: Choose between `[O]verwrite` (atomic in-place replacement), `[L]`ocal (save `converted_*` to CWD), or `[R]`emote (save `converted_*` next to source files).
     -   **Smart Batch Output**: Batch conversions automatically create a `converted_<directory>/` folder with original filenames preserved, instead of prefixing every file.
-    -   **NAS-Safe Atomic Swaps**: Overwrites are safely processed in a hidden `.trackremux_staging/` directory and shifted via instantaneous atomic swaps to avoid media server race conditions, keeping original files safely in `.trackremux_trash/` for recovery.
+    -   **NAS-Safe Atomic Swaps**: Overwrites are safely processed in a hidden `.trackremux_staging/` directory and shifted via instantaneous atomic swaps to avoid media server race conditions, keeping displaced original files in `.trackremux_trash/` for recovery until you explicitly remove them with `trackremux cleanup --yes` (preview with `cleanup --dry-run`). Non-overwrite modes refuse to replace an existing output file unless `--overwrite-existing` is passed.
     -   **Read-Only Detection**: Automatically warns when the source filesystem is read-only, preventing failed Overwrite/Remote saves.
 -   **Intelligent HD Audio Fallbacks (THD/DTS → EAC3/AC3)**:
     -   Automatically transcode high-bitrate incompatible formats (DTS-HD MA, TrueHD, DTS) down to universally compatible `EAC3 5.1` (1024kbps) or `AC3 640k` via the `[C]` hotkey.
@@ -173,7 +173,7 @@ trackremux profile set --keep-langs eng,rus --prefer-ac3-over-hd true
 trackremux queue list --json
 trackremux queue move <task_id> up --json
 trackremux queue run
-trackremux cleanup /path/to/library --json
+trackremux cleanup /path/to/library --dry-run   # preview; add --yes to actually delete
 ```
 
 #### AI Agent Skill (`SKILL.md`)

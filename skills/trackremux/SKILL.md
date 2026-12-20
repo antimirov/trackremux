@@ -152,7 +152,7 @@ trackremux queue run --once --json            # process one pending task synchro
 trackremux queue retry --json                 # re-queue failed tasks as pending
 trackremux queue remove <TASK_ID> --json
 trackremux queue clear --json                 # clear completed and failed tasks
-trackremux cleanup /path/to/library --json    # remove leftover .trackremux_trash / .trackremux_staging
+trackremux cleanup /path/to/library --dry-run --json  # preview trash/staging removal; deletion requires --yes
 ```
 
 ## Safety Guidelines

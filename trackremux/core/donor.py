@@ -112,6 +112,7 @@ class DonorAligner:
         """
         cmd = [
             "ffmpeg",
+            "-nostdin",
             "-hide_banner", "-nostats", "-v", "info",
             "-ss", "0",
             "-t", str(cls.PROBE_SECS),
@@ -125,6 +126,7 @@ class DonorAligner:
         try:
             proc = subprocess.Popen(
                 cmd,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
                 text=True,

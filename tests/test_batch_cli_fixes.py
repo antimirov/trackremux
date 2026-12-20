@@ -144,7 +144,7 @@ class BatchAndCLICorrectnessTests(unittest.TestCase):
         empty_staging = os.path.join(self.tmpdir, "sub", ".trackremux_staging")
         os.makedirs(empty_staging)
 
-        rc, out, _ = self._run(["cleanup", self.tmpdir, "--json"])
+        rc, out, _ = self._run(["cleanup", self.tmpdir, "--yes", "--json"])
         self.assertEqual(rc, 0)
         payload = json.loads(out)
         self.assertEqual(payload["removed"], 1)
@@ -154,7 +154,7 @@ class BatchAndCLICorrectnessTests(unittest.TestCase):
         trash = os.path.join(self.tmpdir, ".trackremux_trash")
         os.makedirs(trash)
         with mock.patch("trackremux.cli.shutil.rmtree", side_effect=PermissionError("denied")):
-            rc, out, err = self._run(["cleanup", self.tmpdir, "--json"])
+            rc, out, err = self._run(["cleanup", self.tmpdir, "--yes", "--json"])
         self.assertEqual(rc, 1)
         self.assertEqual(json.loads(out)["freed_bytes"], 0)
         self.assertIn("denied", err)

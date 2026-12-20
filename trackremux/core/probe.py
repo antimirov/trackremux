@@ -25,10 +25,12 @@ class MediaProbe:
             file_path,
         ]
 
-        result = subprocess.run(cmd, capture_output=True, timeout=60)
+        result = subprocess.run(
+            cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=60
+        )
         if result.returncode != 0:
             err_msg = result.stderr.decode("utf-8", errors="replace").strip()
-            raise Exception(f"ffprobe failed: {err_msg}")
+            raise RuntimeError(f"ffprobe failed: {err_msg}")
 
         try:
             text_data = result.stdout.decode("utf-8")
