@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.15.4] - 2026-12-20
+
+### Added
+- **Deferred Queue Startup, Same-Volume Scan Pause & Directory Snapshots** (`#43`): Deferred `QueueWorker.start()` until the initial `FileExplorer` scan finishes (or a 10s fallback deadline; `single_file` mode still starts immediately) so `ffmpeg` does not starve startup directory listings. Added pure-string volume-prefix matching in `TrackRemuxApp` and `GlobalScanner.should_pause_background` to pause unprioritized `background_queue` probing on the active remux volume while keeping `priority_queue` items and other volumes running. Added a `dir_snapshot` SQLite table in `ProbeCache` so `FileExplorer` renders cached listings immediately with a `Syncing...` badge, skips SMB `os.listdir` during snapshot render, reconciles/prunes after live scans succeed, and preserves snapshots on scan failure. Updated the loading screen to display live scan counts and active queue job context (`Queue busy: <file> (<pct>%) — [V] Queue | [Q] Quit`).
+
 ## [0.15.3] - 2026-12-20
 
 ### Fixed
