@@ -394,6 +394,73 @@ class ProbeCacheTests(unittest.TestCase):
             self.assertIn("Probe error: ffprobe failed: Library not loaded: libx265.217.dylib", rendered)
         scanner.stop()
 
+    def test_dir_snapshot_roundtrip_and_corrupt_handling(self):
+        target_dir = os.path.join(self.tmpdir, "movies")
+        os.makedirs(target_dir, exist_ok=True)
+        self.assertIsNone(self.cache.get_dir_snapshot(target_dir))
+
+        self.cache.put_dir_snapshot(
+            target_dir,
+            dirs=["Sub"],
+            files=["Film.mkv"],
+            file_stats={"Film.mkv": (12345, 999)},
+            local_converted={"converted_Film.mkv"},
+        )
+        snap = self.cache.get_dir_snapshot(target_dir)
+        assert snap is not None
+        dirs, files, file_stats, local_converted = snap
+        self.assertEqual(dirs, ["Sub"])
+        self.assertEqual(files, ["Film.mkv"])
+        self.assertEqual(file_stats, {"Film.mkv": (12345, 999)})
+        self.assertIsInstance(file_stats["Film.mkv"], tuple)
+        self.assertEqual(local_converted, {"converted_Film.mkv"})
+
+        # Corrupt JSON returns None safely
+        assert self.cache._conn is not None
+        self.cache._conn.execute(
+            "UPDATE dir_snapshot SET entries_json = ? WHERE dir_path = ?",
+            ("{bad", os.path.normpath(os.path.abspath(target_dir))),
+        )
+        self.cache._conn.commit()
+        self.assertIsNone(self.cache.get_dir_snapshot(target_dir))
+
+    def test_scanner_pauses_background_queue_on_busy_volume(self):
+        movie_vol = "/Volumes/Media/Movies/a.mkv"
+        local_vol = os.path.join(self.tmpdir, "local.mkv")
+        with open(local_vol, "wb") as fh:
+            fh.write(b"x")
+
+        done: list[str] = []
+        done_evt = __import__("threading").Event()
+
+        def pause_fn(path: str) -> bool:
+            return path.startswith("/Volumes/Media")
+
+        scanner = GlobalScanner(cache=self.cache, should_pause_background=pause_fn)
+        try:
+            scanner.add_background_items(
+                [
+                    (movie_vol, lambda p, _m: done.append(p)),
+                    (local_vol, lambda p, _m: (done.append(p), done_evt.set())),
+                ]
+            )
+            fake_media = MediaFile(path=local_vol, filename="local.mkv")
+            with mock.patch.object(MediaProbe, "probe_cached", return_value=fake_media):
+                self.assertTrue(done_evt.wait(timeout=2.0))
+            self.assertEqual(done, [local_vol])
+            with scanner.queue_lock:
+                self.assertEqual([item[0] for item in scanner.background_queue], [movie_vol])
+
+            # Explicit priority items still run even on the paused volume
+            prio_evt = __import__("threading").Event()
+            with mock.patch.object(
+                MediaProbe, "probe_cached", return_value=MediaFile(path=movie_vol, filename="a.mkv")
+            ), mock.patch("os.path.exists", return_value=True):
+                scanner.add_priority_items([(movie_vol, lambda _p, _m: prio_evt.set())])
+                self.assertTrue(prio_evt.wait(timeout=2.0))
+        finally:
+            scanner.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

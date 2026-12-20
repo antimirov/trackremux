@@ -8,11 +8,12 @@ from .probe import MediaProbe
 
 
 class GlobalScanner:
-    def __init__(self, cache=None):
+    def __init__(self, cache=None, should_pause_background=None):
         self.priority_queue = collections.deque()
         self.background_queue = collections.deque()
         self.processed_files = {}  # Cache: path -> MediaFile object
         self.cache = cache
+        self.should_pause_background = should_pause_background
         self.queue_lock = threading.Lock()
         self.running = True
         self.thread = threading.Thread(target=self._worker, daemon=True)
@@ -82,7 +83,19 @@ class GlobalScanner:
                 if self.priority_queue:
                     task = self.priority_queue.popleft()
                 elif self.background_queue:
-                    task = self.background_queue.popleft()
+                    pause_fn = self.should_pause_background
+                    if pause_fn is None:
+                        task = self.background_queue.popleft()
+                    else:
+                        for i, cand in enumerate(self.background_queue):
+                            try:
+                                paused = bool(pause_fn(cand[0]))
+                            except Exception:
+                                paused = False
+                            if not paused:
+                                del self.background_queue[i]
+                                task = cand
+                                break
 
             if not task:
                 time.sleep(0.1)

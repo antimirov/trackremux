@@ -139,6 +139,15 @@ class ProbeCache:
                         ON probe_cache (filename, size_bytes, probe_version)
                         """
                     )
+                    conn.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS dir_snapshot (
+                            dir_path TEXT PRIMARY KEY,
+                            entries_json TEXT NOT NULL,
+                            updated_at REAL NOT NULL
+                        )
+                        """
+                    )
                     conn.commit()
                     self._conn = conn
                     return
@@ -403,6 +412,80 @@ class ProbeCache:
             return False
 
         return bool(actual_hash == row[0])
+
+    def get_dir_snapshot(
+        self, dir_path: str
+    ) -> Optional[Tuple[list[str], list[str], Dict[str, Tuple[int, int]], set[str]]]:
+        """Return cached (dirs, files, file_stats, local_converted) for dir_path from local SQLite."""
+        norm_dir = os.path.normpath(os.path.abspath(dir_path))
+        with self._lock:
+            if self._conn is None:
+                return None
+            try:
+                row = self._conn.execute(
+                    "SELECT entries_json FROM dir_snapshot WHERE dir_path = ?",
+                    (norm_dir,),
+                ).fetchone()
+            except Exception as exc:
+                logger.warning("ProbeCache.get_dir_snapshot failed for %s: %s", norm_dir, exc)
+                return None
+
+        if row is None:
+            return None
+
+        try:
+            raw = json.loads(row[0])
+            if not isinstance(raw, dict):
+                return None
+            dirs = [str(d) for d in raw.get("dirs", [])]
+            files = [str(f) for f in raw.get("files", [])]
+            raw_stats = raw.get("file_stats", {})
+            file_stats: Dict[str, Tuple[int, int]] = {}
+            if isinstance(raw_stats, dict):
+                for fname, pair in raw_stats.items():
+                    if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                        file_stats[str(fname)] = (int(pair[0]), int(pair[1]))
+            local_converted = {str(c) for c in raw.get("local_converted", [])}
+            return dirs, files, file_stats, local_converted
+        except Exception as exc:
+            logger.warning("ProbeCache.get_dir_snapshot decode failed for %s: %s", norm_dir, exc)
+            return None
+
+    def put_dir_snapshot(
+        self,
+        dir_path: str,
+        dirs: list[str],
+        files: list[str],
+        file_stats: Dict[str, Tuple[int, int]],
+        local_converted: set[str],
+    ) -> None:
+        """Persist a lightweight local directory listing snapshot for instant SMB startup."""
+        norm_dir = os.path.normpath(os.path.abspath(dir_path))
+        payload = json.dumps(
+            {
+                "dirs": dirs,
+                "files": files,
+                "file_stats": {k: [v[0], v[1]] for k, v in file_stats.items()},
+                "local_converted": sorted(local_converted),
+            },
+            separators=(",", ":"),
+            ensure_ascii=False,
+        )
+        now = time.time()
+        with self._lock:
+            if self._conn is None:
+                return
+            try:
+                self._conn.execute(
+                    """
+                    INSERT OR REPLACE INTO dir_snapshot (dir_path, entries_json, updated_at)
+                    VALUES (?, ?, ?)
+                    """,
+                    (norm_dir, payload, now),
+                )
+                self._conn.commit()
+            except Exception as exc:
+                logger.warning("ProbeCache.put_dir_snapshot failed for %s: %s", norm_dir, exc)
 
 
 _DEFAULT_CACHE_LOCK = threading.Lock()

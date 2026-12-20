@@ -249,6 +249,69 @@ class TUIFixesTests(unittest.TestCase):
         self.assertFalse(TrackEditor._is_relevant_external_dir(".trackremux_staging", base))
         self.assertFalse(TrackEditor._is_relevant_external_dir("converted_Movies", base))
 
+    def test_volume_key_and_explorer_snapshot_and_loading_banner(self):
+        from trackremux.core.cache import ProbeCache
+        from trackremux.tui.app import TrackRemuxApp, _volume_key
+
+        self.assertEqual(_volume_key("/Volumes/Media/Movies/a.mkv"), "/Volumes/Media")
+        self.assertEqual(_volume_key("/Volumes/Backup/b.mkv"), "/Volumes/Backup")
+        self.assertEqual(_volume_key("/Users/alice/Movies/c.mkv"), "/Users")
+
+        fake_app = object.__new__(TrackRemuxApp)
+        active = mock.Mock(media_file_dict={"path": "/Volumes/Media/Movies/hero.mkv", "filename": "hero.mkv"})
+        fake_app.queue_worker = mock.Mock(current_task=active, percent=42)
+        self.assertTrue(fake_app._should_pause_background_scan("/Volumes/Media/TV/ep.mkv"))
+        self.assertFalse(fake_app._should_pause_background_scan("/Volumes/Backup/ep.mkv"))
+        self.assertFalse(fake_app._should_pause_background_scan("/Users/alice/ep.mkv"))
+
+        # Snapshot preserved when live scan fails, and loading screen renders queue status
+        lines: list[str] = []
+
+        class RecordingScr(_TinyStdscr):
+            def addstr(self, _y, _x, text, _attr=0):
+                lines.append(text)
+
+        cache = ProbeCache(db_path=os.path.join(self.tmpdir, "cache.db"))
+        try:
+            cache.put_dir_snapshot(
+                self.tmpdir,
+                dirs=["Extras"],
+                files=["CachedFilm.mkv"],
+                file_stats={"CachedFilm.mkv": (500, 100)},
+                local_converted=set(),
+            )
+
+            class DummyApp:
+                stdscr = RecordingScr(24, 100)
+                mouse_enabled = False
+                scanner = None
+                donor_cache = None
+                queue_manager = mock.Mock(get_tasks=lambda: [])
+                queue_worker = mock.Mock(current_task=active, percent=42)
+
+            with (
+                mock.patch("threading.Thread"),
+                mock.patch("curses.color_pair", return_value=0),
+                mock.patch("trackremux.tui.explorer.get_probe_cache", return_value=cache),
+            ):
+                exp = FileExplorer(DummyApp(), self.tmpdir)
+                exp.load_start_time = 0.0  # bypass 200ms debounce
+                exp.load_status = "Scanning directory... (1 dirs, 2 videos)"
+                exp.draw()
+                rendered_loading = "\n".join(lines)
+                self.assertIn("Scanning directory... (1 dirs, 2 videos)", rendered_loading)
+                self.assertIn("Queue busy: hero.mkv (42%)", rendered_loading)
+
+                with mock.patch.object(exp, "_scan_directory", return_value=([], [], {}, set(), False)):
+                    exp._async_load()
+                self.assertTrue(exp.initial_load_done.is_set())
+                self.assertFalse(exp.loading)
+                self.assertFalse(exp.syncing)
+                self.assertEqual(exp.dirs, ["Extras"])
+                self.assertEqual(exp.files, ["CachedFilm.mkv"])
+        finally:
+            cache.close()
+
 
 if __name__ == "__main__":
     unittest.main()
