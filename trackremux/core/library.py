@@ -403,6 +403,7 @@ def scan_media_path(
 
     items: list[MediaFile] = []
     pending_dirs = [abs_path]
+    root_real = os.path.realpath(abs_path)
     visited_dirs: set[tuple[int, int]] = set()
     while pending_dirs:
         current = pending_dirs.pop(0)
@@ -426,7 +427,27 @@ def scan_media_path(
             continue
         items.extend(dir_media)
         if recursive:
-            pending_dirs = [os.path.join(current, d) for d in child_dirs] + pending_dirs
+            child_paths = []
+            for d in child_dirs:
+                child = os.path.join(current, d)
+                # A symlinked directory must not pull the scan outside the
+                # tree the user asked to scan. (Symlinked *files* inside
+                # the tree are kept: media libraries commonly use them.)
+                if os.path.islink(child):
+                    child_real = os.path.realpath(child)
+                    try:
+                        inside = os.path.commonpath([child_real, root_real]) == root_real
+                    except ValueError:
+                        inside = False
+                    if not inside:
+                        if on_event:
+                            on_event(
+                                "scandir_skip_symlink",
+                                {"dir_path": child, "target": child_real},
+                            )
+                        continue
+                child_paths.append(child)
+            pending_dirs = child_paths + pending_dirs
     return items
 
 
@@ -506,6 +527,81 @@ def filter_and_sort_media(
     return filtered
 
 
+_EPISODE_PATTERNS = [
+    re.compile(r"(?<![a-z0-9])s(\d{1,2})e(\d{1,3})(?![0-9])", re.IGNORECASE),
+    re.compile(r"(?<![0-9])(\d{1,2})x(\d{2})(?![0-9])"),
+    re.compile(r"(?<![a-z0-9])ep?(\d{1,3})(?![0-9])", re.IGNORECASE),
+]
+
+
+def episode_marker(name: str) -> Optional[tuple[Optional[int], int]]:
+    """Extract (season, episode) from a filename stem, or None.
+
+    Season is None for season-less markers (``Ep03``). Bare numbers are
+    deliberately not markers: years and resolutions must not match.
+    """
+    stem = os.path.splitext(os.path.basename(name))[0]
+    for pat_idx, pat in enumerate(_EPISODE_PATTERNS):
+        m = pat.search(stem)
+        if m:
+            if pat_idx <= 1:
+                return int(m.group(1)), int(m.group(2))
+            return None, int(m.group(1))
+    return None
+
+
+def external_matches_media(media_filename: str, external_filename: str) -> bool:
+    """True when an external audio/subtitle file belongs to this media file.
+
+    Episode files require the same episode marker on the external file:
+    a generic ``Show.srt`` (no marker) must not attach to every episode,
+    and ``Show S01E01.srt`` must not attach to S01E02. Movies (no marker
+    on the media file) keep the mutual-prefix rule, but an external file
+    carrying an episode marker never matches a marker-less media file.
+    """
+    base = os.path.splitext(os.path.basename(media_filename))[0].lower()
+    fname_lower = os.path.basename(external_filename).lower()
+    stem_lower = os.path.splitext(fname_lower)[0]
+
+    media_marker = episode_marker(base)
+    ext_marker = episode_marker(stem_lower)
+    if media_marker is not None or ext_marker is not None:
+        if media_marker is None or ext_marker is None:
+            return False
+        media_season, media_ep = media_marker
+        ext_season, ext_ep = ext_marker
+        if media_ep != ext_ep:
+            return False
+        if media_season is not None and ext_season is not None and media_season != ext_season:
+            return False
+
+    # Mutual prefix: Movie.en.srt ~ Movie.mkv; Movie.srt ~ Movie[tag].mkv
+    if fname_lower.startswith(base):
+        rest = fname_lower[len(base):]
+        if not rest or rest[0] in (".", "_", "-", " ", "[", "("):
+            return True
+    if len(stem_lower) >= 3 and base.startswith(stem_lower):
+        rest = base[len(stem_lower):]
+        if not rest or rest[0] in (".", "_", "-", " ", "[", "("):
+            return True
+    # Same episode marker but different series prefix style, e.g.
+    # "Show.S01E01.mkv" vs "Show S01E01.ukr.srt": compare the part before
+    # the marker, normalized.
+    if media_marker is not None and ext_marker is not None:
+        def _series_prefix(stem: str) -> str:
+            for pat in _EPISODE_PATTERNS:
+                m = pat.search(stem)
+                if m:
+                    return re.sub(r"[^a-z0-9]+", "", stem[: m.start()].lower())
+            return re.sub(r"[^a-z0-9]+", "", stem.lower())
+
+        media_prefix = _series_prefix(base)
+        ext_prefix = _series_prefix(stem_lower)
+        if media_prefix and media_prefix == ext_prefix:
+            return True
+    return False
+
+
 def discover_external_tracks(
     file_path: str,
     media_file: MediaFile,
@@ -517,7 +613,6 @@ def discover_external_tracks(
     """Discover sibling/subfolder external audio and subtitle tracks for file_path."""
     abs_file = os.path.abspath(file_path)
     directory = os.path.dirname(abs_file)
-    base_name = os.path.splitext(media_file.filename)[0]
     probe_cache = cache or get_probe_cache()
 
     scanned_files: list[str] = []
@@ -540,7 +635,6 @@ def discover_external_tracks(
         return []
 
     discovered: list[Track] = []
-    base = base_name.lower()
 
     for full in sorted(scanned_files):
         fname = os.path.basename(full)
@@ -550,19 +644,7 @@ def discover_external_tracks(
         if not (is_audio or is_sub):
             continue
 
-        matched = False
-        if fname_lower.startswith(base):
-            rest = fname_lower[len(base) :]
-            if not rest or rest[0] in (".", "_", "-", " ", "[", "("):
-                matched = True
-
-        stem_lower = os.path.splitext(fname)[0].lower()
-        if not matched and len(stem_lower) >= 3 and base.startswith(stem_lower):
-            rest = base[len(stem_lower) :]
-            if not rest or rest[0] in (".", "_", "-", " ", "[", "("):
-                matched = True
-
-        if not matched:
+        if not external_matches_media(media_file.filename, fname):
             continue
 
         try:
@@ -648,6 +730,17 @@ def import_donor_tracks(
     if not donor_audio:
         raise ValueError(f"No audio tracks found in donor file: {abs_donor}")
 
+    # Resolve the selection before aligning so only tracks that will
+    # actually be imported are aligned (#51).
+    if donor_tracks is not None:
+        wanted = set(donor_tracks)
+        chosen = [t for t in donor_audio if t.index in wanted]
+        missing = sorted(wanted - {t.index for t in chosen})
+        if missing:
+            raise ValueError(f"Donor audio stream index(es) not found: {missing}")
+    else:
+        chosen = donor_audio
+
     if offset_seconds is not None:
         resolved_offset = float(offset_seconds)
         confidence = 1.0
@@ -665,17 +758,19 @@ def import_donor_tracks(
         else:
             raise ValueError("Target file has no audio track to align against; pass --donor-offset.")
         resolved_offset, confidence = DonorAligner.align_best_track(
-            media_file.path, ref_stream, abs_donor, donor_media.tracks
+            media_file.path,
+            ref_stream,
+            abs_donor,
+            donor_media.tracks,
+            track_indexes=[t.index for t in chosen],
         )
-
-    if donor_tracks is not None:
-        wanted = set(donor_tracks)
-        chosen = [t for t in donor_audio if t.index in wanted]
-        missing = sorted(wanted - {t.index for t in chosen})
-        if missing:
-            raise ValueError(f"Donor audio stream index(es) not found: {missing}")
-    else:
-        chosen = donor_audio
+        if confidence < DonorAligner.MIN_CONFIDENCE:
+            raise ValueError(
+                f"Donor alignment confidence {confidence:.0%} is below the "
+                f"{DonorAligner.MIN_CONFIDENCE:.0%} minimum; refusing to import "
+                "a possibly mis-synced track. Pass --donor-offset to import "
+                "with a manual offset."
+            )
 
     norm_lang = normalize_language_code(language) if language else None
     existing_max = max(
@@ -739,32 +834,18 @@ def apply_track_edits(
             track.tags["title"] = title
 
     if config is not None:
+        # Evaluate the profile once over internal + external tracks together
+        # (keyed by object identity, so external index collisions are safe).
+        # Splitting the evaluation per source made prefer-AC3-over-HD
+        # inconsistent: an external default AC3 could not disable an
+        # internal HD track here, while the TUI profile path did (#54).
         protected = protected_track_ids or set()
-        internal_media = MediaFile(
-            path=media_file.path,
-            filename=media_file.filename,
-            duration=media_file.duration,
-            size_bytes=media_file.size_bytes,
-            tracks=[t for t in media_file.tracks if t.source_path is None],
-        )
-        internal_states = config.get_target_states(internal_media)
+        states = config.get_target_states_by_id(media_file)
         for track in media_file.tracks:
             if id(track) in protected or track.codec_type == "video":
                 continue
-            if track.source_path is None:
-                if track.index in internal_states:
-                    track.enabled = internal_states[track.index]
-            else:
-                single_media = MediaFile(
-                    path=media_file.path,
-                    filename=media_file.filename,
-                    duration=media_file.duration,
-                    size_bytes=media_file.size_bytes,
-                    tracks=[track],
-                )
-                ext_state = config.get_target_states(single_media)
-                if track.index in ext_state:
-                    track.enabled = ext_state[track.index]
+            if id(track) in states:
+                track.enabled = states[id(track)]
 
     if keep is not None:
         keep_ids = {id(resolve_track(media_file.tracks, sel)) for sel in keep}
@@ -813,8 +894,11 @@ def find_donor_candidates(
     media_by_path: dict[str, MediaFile] = {}
     for item in candidates:
         if not item.probe_error:
+            # DonorCache registers/returns realpaths; key the lookup the
+            # same way or candidates reached via a symlinked directory
+            # silently lose their media info (#55).
             donor_cache.register(item.path, item.duration)
-            media_by_path[item.path] = item
+            media_by_path.setdefault(os.path.realpath(item.path), item)
 
     matches = donor_cache.get_donors(target_media.path, target_media.duration)
     env_a: Optional[list[float]] = None

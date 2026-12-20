@@ -82,6 +82,12 @@ class DonorAligner:
     SEARCH_WINDOW = 15.0  # ± seconds to search
     SILENCE_FLOOR = -70.0
     MIN_STD_DB = 1.5  # reject flat/silent intros that falsely score MAE=0.0
+    # Auto-aligned donor imports below this confidence are refused (#51).
+    # An explicit manual offset bypasses the gate.
+    MIN_CONFIDENCE = 0.5
+    # Half-vs-half offset disagreement beyond this (seconds) indicates
+    # speed drift; confidence is scaled down so the gate can refuse it.
+    MAX_DRIFT_SECONDS = 0.25
     _proc_lock = threading.Lock()
     _active_procs: set[subprocess.Popen] = set()
 
@@ -133,6 +139,10 @@ class DonorAligner:
             with cls._proc_lock:
                 cls._active_procs.add(proc)
             _, output = proc.communicate(timeout=60)
+            if proc.returncode != 0:
+                # A failed ffmpeg run may still emit partial ebur128 lines;
+                # aligning on a truncated envelope is worse than no result.
+                return []
         except subprocess.TimeoutExpired:
             if proc is not None:
                 try:
@@ -176,18 +186,12 @@ class DonorAligner:
             return []
         return [samples.get(i, cls.SILENCE_FLOOR) for i in range(max_bin + 1)]
 
-    @staticmethod
-    def _sliding_mae(ref: list[float], query: list[float], hz: int, window: float) -> tuple[float, float]:
-        """
-        Slide `query` against `ref` in ±window seconds over the full overlapping envelope.
-        Rejects flat/silent overlaps so silent logos cannot produce fake confidence=1.0.
-        Returns (best_offset_seconds, confidence_0_to_1).
-        """
+    @classmethod
+    def _shift_maes(cls, ref, query, hz, window):
+        """Return [(shift_samples, mae), ...] for every valid shift."""
         max_shift = int(window * hz)
-        best_offset = 0
-        best_mae = float("inf")
-        found_valid = False
-
+        min_overlap = max(20, min(300, int(0.5 * min(len(ref), len(query)))))
+        results = []
         # Evaluate shifts ordered by distance from 0 so exact ties prefer smaller offset
         shifts = sorted(range(-max_shift, max_shift + 1), key=lambda s: (abs(s), s))
         for shift in shifts:
@@ -195,33 +199,82 @@ class DonorAligner:
                 ref_start, query_start = shift, 0
             else:
                 ref_start, query_start = 0, -shift
-
             overlap = min(len(ref) - ref_start, len(query) - query_start)
-            if overlap < 20:
+            if overlap < min_overlap:
                 continue
-
             r_sub = ref[ref_start : ref_start + overlap]
             q_sub = query[query_start : query_start + overlap]
-
             mean_r = sum(r_sub) / overlap
             mean_q = sum(q_sub) / overlap
             var_r = sum((v - mean_r) ** 2 for v in r_sub) / overlap
             var_q = sum((v - mean_q) ** 2 for v in q_sub) / overlap
-            if var_r < DonorAligner.MIN_STD_DB ** 2 or var_q < DonorAligner.MIN_STD_DB ** 2:
+            if var_r < cls.MIN_STD_DB ** 2 or var_q < cls.MIN_STD_DB ** 2:
                 continue
-
             mae = sum(abs((r_sub[i] - mean_r) - (q_sub[i] - mean_q)) for i in range(overlap)) / overlap
-            found_valid = True
-            if mae < best_mae:
-                best_mae = mae
-                best_offset = shift
+            results.append((shift, mae))
+        return results
 
-        if not found_valid:
+    @classmethod
+    def _best_shift(cls, ref, query, hz, window):
+        """Return (best_shift, best_mae, second_best_far_mae) or None.
+
+        The second-best MAE is taken at least 2 seconds away from the best
+        shift, so it measures how distinctive the winning alignment is
+        versus the best unrelated alignment.
+        """
+        maes = cls._shift_maes(ref, query, hz, window)
+        if not maes:
+            return None
+        best_shift, best_mae = min(maes, key=lambda item: (item[1], abs(item[0]), item[0]))
+        far = [mae for shift, mae in maes if abs(shift - best_shift) > 2 * hz]
+        second_best = min(far) if far else best_mae
+        return best_shift, best_mae, second_best
+
+    @classmethod
+    def _sliding_mae(cls, ref: list[float], query: list[float], hz: int, window: float) -> tuple[float, float]:
+        """
+        Slide `query` against `ref` in ±window seconds over the full overlapping envelope.
+        Rejects flat/silent overlaps so silent logos cannot produce fake confidence=1.0.
+        Returns (best_offset_seconds, confidence_0_to_1).
+
+        Confidence is calibrated by distinctiveness — best MAE versus the
+        best MAE at an unrelated shift — not just the absolute best MAE:
+        unrelated or out-of-window envelopes have many shifts with a similar
+        MAE, so they score low even when that MAE is small in absolute terms
+        (previously a smooth unrelated pair scored ~0.94). A best shift at
+        the edge of the search window is capped below MIN_CONFIDENCE because
+        the true optimum may lie outside the window. When the first and
+        second halves disagree on the offset (speed drift), confidence is
+        scaled down proportionally to the disagreement.
+        """
+        found = cls._best_shift(ref, query, hz, window)
+        if found is None:
             return 0.0, 0.0
+        best_shift, best_mae, second_best_mae = found
 
-        offset_seconds = best_offset / hz
-        confidence = max(0.0, min(1.0, 1.0 - best_mae / 15.0))
-        return offset_seconds, confidence
+        if second_best_mae > 0:
+            distinctiveness = max(0.0, 1.0 - best_mae / second_best_mae)
+        else:
+            distinctiveness = 1.0 if best_mae == 0 else 0.0
+        absolute = max(0.0, min(1.0, 1.0 - best_mae / 12.0))
+        confidence = max(0.0, min(1.0, distinctiveness * 1.4)) * absolute
+
+        max_shift = int(window * hz)
+        if abs(best_shift) >= max_shift:
+            confidence = min(confidence, cls.MIN_CONFIDENCE - 0.01)
+
+        # Drift check: a constant offset must fit both halves. Only worth
+        # the extra passes when the match would otherwise be trusted.
+        if confidence >= cls.MIN_CONFIDENCE and min(len(ref), len(query)) >= 400:
+            half = min(len(ref), len(query)) // 2
+            first = cls._best_shift(ref[:half], query[:half], hz, window)
+            second = cls._best_shift(ref[half:], query[half:], hz, window)
+            if first is not None and second is not None:
+                drift = abs(first[0] - second[0]) / hz
+                if drift > cls.MAX_DRIFT_SECONDS:
+                    confidence *= max(0.0, 1.0 - (drift - cls.MAX_DRIFT_SECONDS))
+
+        return best_shift / hz, confidence
 
     @classmethod
     def align_best_track(
@@ -231,11 +284,16 @@ class DonorAligner:
         file_b: str,
         tracks_b: list,
         env_a: Optional[list[float]] = None,
+        track_indexes: Optional[list[int]] = None,
     ) -> tuple[float, float]:
         """
-        Compute the offset between stream_a in file_a and ALL audio tracks in file_b,
-        returning the (offset, confidence) of the best match.
+        Compute the offset between stream_a in file_a and audio tracks in
+        file_b, returning the (offset, confidence) of the best match.
         Optionally accepts a pre-computed `env_a` to speed up bulk scans.
+
+        When `track_indexes` is given, only those donor tracks are aligned
+        (the tracks actually being imported); otherwise every audio track
+        is tried, which is what candidate ranking wants.
         """
         if env_a is None:
             env_a = cls._extract_envelope(file_a, stream_a)
@@ -247,6 +305,9 @@ class DonorAligner:
         best_conf = -1.0
 
         audio_b = [t for t in tracks_b if t.codec_type == "audio"]
+        if track_indexes is not None:
+            wanted = set(track_indexes)
+            audio_b = [t for t in audio_b if t.index in wanted]
         for t_b in audio_b:
             env_b = cls._extract_envelope(file_b, t_b.index)
             if not env_b:

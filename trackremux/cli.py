@@ -721,17 +721,31 @@ def _cmd_remux(args: argparse.Namespace) -> int:
                     f"'{path}' ({target_fp})."
                 )
             if args.include_external:
+                # Per-episode discovery: each target gets its own external
+                # files; the template's external files are never copied
+                # across episodes (#54).
                 target.tracks.extend(discover_external_tracks(path, target, force=args.force))
-            BatchDetector.apply_template(
-                template_media,
-                target,
-                copy_titles=bool(set_title),
-                copy_external=False,
-            )
             if args.enable_external:
+                # Precedence matches single-file mode: --enable-external is
+                # the starting state, then template external state (by
+                # identity) overrides it for matched tracks. Unmatched
+                # target externals stay enabled.
                 for track in target.tracks:
                     if track.source_path is not None:
                         track.enabled = True
+            dropped_external = BatchDetector.apply_template(
+                template_media,
+                target,
+                copy_titles=bool(set_title),
+                copy_external=True,
+            )
+            for track in dropped_external:
+                if track.enabled:
+                    print(
+                        f"Warning: template external track {track.source_path} "
+                        f"has no counterpart for {path}; not copied.",
+                        file=sys.stderr,
+                    )
             prepared.append(target)
     else:
         for path in files:
