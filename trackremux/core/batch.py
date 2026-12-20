@@ -74,16 +74,17 @@ class BatchDetector:
         return f"V:{len(v_tracks)}|A:{len(a_tracks)}({a_langs})|S:{len(s_tracks)}({s_langs})"
 
     @classmethod
-    def detect_groups(cls, files: List[MediaFile]) -> List[BatchGroup]:
+    def detect_groups(cls, files: List[MediaFile], include_singletons: bool = False) -> List[BatchGroup]:
         """
         Scans a list of files and returns valid batches.
         A valid batch must:
-        1. Have >= 2 files
+        1. Have >= 2 files (unless include_singletons=True, for callers that
+           want every file accounted for in exactly one group)
         2. Share the same structural fingerprint
         3. Match a series regex pattern OR be very similar in naming (TODO?)
            Grouping relies on regex patterns for the batch name.
         """
-        if len(files) < 2:
+        if len(files) < 2 and not include_singletons:
             return []
 
         # Group by Fingerprint first
@@ -139,12 +140,15 @@ class BatchDetector:
 
             # Add valid groups (>= 2 files only, matching contract)
             for bg in series_groups.values():
-                if bg.count >= 2:
+                if bg.count >= 2 or include_singletons:
                     batches.append(bg)
 
             # Evaluate remaining files for generic batching if >= 2 share a structure.
             if fallback_group.count >= 2:
                 fallback_group.name = f"Generic Batch ({fallback_group.count})"
+                batches.append(fallback_group)
+            elif include_singletons and fallback_group.count == 1:
+                fallback_group.name = fallback_group.files[0].filename
                 batches.append(fallback_group)
 
         return batches

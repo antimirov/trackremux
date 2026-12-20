@@ -130,7 +130,9 @@ class ProbeCacheTests(unittest.TestCase):
         self.assertEqual(len(hit.tracks), 3)
         self.assertEqual(hit.tracks[1].profile, "DTS-HD MA")
         self.assertTrue(hit.tracks[1].bit_rate_is_estimated)
-        self.assertTrue(getattr(hit, "_from_disk_cache", False))
+        # Different inode (other mount): hit only after mini-hash verification,
+        # so it no longer needs ensure_verified().
+        self.assertFalse(getattr(hit, "_from_disk_cache", True))
 
     def test_different_server_same_mount_name_misses(self):
         path_a = self._create_file("serverA/Media/Movies/Dune.mkv", b"A" * 100_000)
@@ -177,18 +179,44 @@ class ProbeCacheTests(unittest.TestCase):
         st = os.stat(fpath)
         self.cache.put(fpath, _make_sample_media(fpath, st.st_size, duration=100.0))
 
-        # Overwrite header bytes while preserving exact size and mtime
-        with open(fpath, "r+b") as fh:
-            fh.write(b"MODIFIED_HEAD")
-        os.utime(fpath, ns=(st.st_atime_ns, st.st_mtime_ns))
-
+        # Identity-matched bulk hit is served unverified (flagged for verify).
         hits = self.cache.get_many(
             os.path.dirname(fpath),
-            {"Tampered.mkv": (st.st_size, st.st_mtime_ns)},
+            {"Tampered.mkv": (st.st_size, st.st_mtime_ns, st.st_dev, st.st_ino)},
         )
         cached_media = hits["Tampered.mkv"]
         self.assertTrue(getattr(cached_media, "_from_disk_cache", False))
 
+        # Overwrite header bytes in place, preserving size/mtime/inode.
+        with open(fpath, "r+b") as fh:
+            fh.write(b"MODIFIED_HEAD")
+        os.utime(fpath, ns=(st.st_atime_ns, st.st_mtime_ns))
+
+        # Without identity, get_many hash-verifies and rejects the stale row.
+        self.assertEqual(
+            self.cache.get_many(
+                os.path.dirname(fpath),
+                {"Tampered.mkv": (st.st_size, st.st_mtime_ns)},
+            ),
+            {},
+        )
+
+        # Re-cache the original layout, then ensure_verified must re-probe.
+        self.cache.put(
+            fpath,
+            _make_sample_media(fpath, st.st_size, duration=100.0),
+            mini_hash=compute_mini_hash(fpath, st.st_size),
+        )
+        # Restore a stale hash to simulate the pre-tamper row.
+        assert self.cache._conn is not None
+        self.cache._conn.execute(
+            "UPDATE probe_cache SET mini_hash='stale' WHERE filename='Tampered.mkv'"
+        )
+        self.cache._conn.commit()
+        cached_media = self.cache.get_many(
+            os.path.dirname(fpath),
+            {"Tampered.mkv": (st.st_size, st.st_mtime_ns, st.st_dev, st.st_ino)},
+        )["Tampered.mkv"]
         fresh_media = _make_sample_media(fpath, st.st_size, duration=222.0)
         with mock.patch.object(MediaProbe, "probe", return_value=fresh_media) as mock_probe:
             verified = MediaProbe.ensure_verified(cached_media, cache=self.cache)

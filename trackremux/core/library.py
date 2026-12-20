@@ -228,11 +228,11 @@ def scan_directory_entries(
     dir_path: str,
     *,
     on_event: Optional[ProgressCallback] = None,
-) -> tuple[list[str], list[str], dict[str, tuple[int, int]], set[str]]:
+) -> tuple[list[str], list[str], dict[str, tuple[int, ...]], set[str]]:
     """List child directories, media files, stat tuples, and converted_* files."""
     dirs: list[str] = []
     files: list[str] = []
-    file_stats: dict[str, tuple[int, int]] = {}
+    file_stats: dict[str, tuple[int, ...]] = {}
     local_converted: set[str] = set()
 
     if on_event:
@@ -254,7 +254,7 @@ def scan_directory_entries(
                     try:
                         st_t0 = time.monotonic()
                         st = entry.stat(follow_symlinks=True)
-                        file_stats[entry.name] = (st.st_size, st.st_mtime_ns)
+                        file_stats[entry.name] = (st.st_size, st.st_mtime_ns, st.st_dev, st.st_ino)
                         if on_event:
                             on_event(
                                 "stat_done",

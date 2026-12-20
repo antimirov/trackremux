@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import subprocess
 from typing import Optional
@@ -40,21 +41,44 @@ class MediaProbe:
                 text_data = result.stdout.decode("utf-8", errors="replace")
 
         data = json.loads(text_data)
+        if not isinstance(data, dict):
+            raise ValueError("ffprobe returned non-object JSON")
 
-        format_data = data.get("format") or {}
-        streams_data = data.get("streams") or []
+        format_data = data.get("format")
+        if not isinstance(format_data, dict):
+            format_data = {}
+        streams_data = data.get("streams")
+        if not isinstance(streams_data, list):
+            streams_data = []
 
         def _safe_float(val, default: float = 0.0) -> float:
+            if isinstance(val, bool):
+                return default
             try:
-                return float(val)
+                out = float(val)
             except (TypeError, ValueError):
                 return default
+            return out if math.isfinite(out) and out >= 0 else default
 
         def _safe_int(val, default: int = 0) -> int:
+            if isinstance(val, bool):
+                return default
             try:
-                return int(val)
+                out = int(val) if not isinstance(val, float) else (
+                    int(val) if math.isfinite(val) and val.is_integer() else default
+                )
             except (TypeError, ValueError):
                 return default
+            return out if out >= 0 else default
+
+        def _opt_int(val):
+            if val is None:
+                return None
+            out = _safe_int(val, -1)
+            return out if out > 0 else None
+
+        def _opt_str(val):
+            return val if isinstance(val, str) and val else None
 
         try:
             fallback_size = os.path.getsize(file_path)
@@ -69,6 +93,8 @@ class MediaProbe:
         )
 
         for s in streams_data:
+            if not isinstance(s, dict):
+                continue
             codec_type = s.get("codec_type") or "unknown"
             if codec_type not in ("video", "audio", "subtitle"):
                 continue
@@ -77,27 +103,25 @@ class MediaProbe:
             if not isinstance(tags, dict):
                 tags = {}
             tags_lower = {str(k).lower(): v for k, v in tags.items()}
-            disposition = s.get("disposition") or {}
+            disposition = s.get("disposition")
+            if not isinstance(disposition, dict):
+                disposition = {}
 
             track = Track(
                 index=_safe_int(s.get("index"), 0),
-                codec_name=s.get("codec_name") or "unknown",
+                codec_name=_opt_str(s.get("codec_name")) or "unknown",
                 codec_type=codec_type,
-                language=tags_lower.get("language"),
+                language=_opt_str(tags_lower.get("language")),
                 tags=tags,
-                profile=s.get("profile"),
-                channels=s.get("channels"),
-                channel_layout=s.get("channel_layout"),
-                pix_fmt=s.get("pix_fmt"),
-                color_space=s.get("color_space"),
-                width=s.get("width"),
-                height=s.get("height"),
+                profile=_opt_str(s.get("profile")),
+                channels=_opt_int(s.get("channels")),
+                channel_layout=_opt_str(s.get("channel_layout")),
+                pix_fmt=_opt_str(s.get("pix_fmt")),
+                color_space=_opt_str(s.get("color_space")),
+                width=_opt_int(s.get("width")),
+                height=_opt_int(s.get("height")),
                 bit_rate=None,
-                nb_frames=(
-                    int(s.get("nb_frames"))
-                    if s.get("nb_frames") and str(s.get("nb_frames")).isdigit()
-                    else None
-                ),
+                nb_frames=_opt_int(s.get("nb_frames")),
                 is_attached_pic=disposition.get("attached_pic", 0) == 1,
                 is_default=disposition.get("default", 0) == 1,
                 is_forced=disposition.get("forced", 0) == 1,
@@ -140,10 +164,11 @@ class MediaProbe:
             if track.codec_type == "video" and not track.nb_frames:
                 fps_str = s.get("avg_frame_rate", "0/1")
                 try:
-                    num, den = map(int, fps_str.split("/"))
-                    if den > 0:
+                    num, den = map(int, str(fps_str).split("/"))
+                    if den > 0 and num > 0:
                         fps = num / den
-                        track.nb_frames = int(media_file.duration * fps)
+                        if math.isfinite(fps) and media_file.duration > 0:
+                            track.nb_frames = int(media_file.duration * fps)
                 except Exception:
                     pass
 
@@ -155,12 +180,15 @@ class MediaProbe:
     def probe_cached(
         file_path: str,
         force: bool = False,
-        verify_hash: bool = False,
+        verify_hash: bool = True,
         cache: Optional[ProbeCache] = None,
     ) -> MediaFile:
         """
         Probe a media file with persistent SQLite caching.
         If force=True, bypasses the cache and updates it with fresh ffprobe data.
+        Cache hits are mini-hash verified by default so a replaced file with
+        the same size/mtime cannot inherit the old track layout; pass
+        verify_hash=False only for listing paths that verify before use.
         """
         file_path = os.path.abspath(file_path)
         if not os.path.exists(file_path):
@@ -174,11 +202,13 @@ class MediaProbe:
 
         pre_size: Optional[int] = None
         pre_mtime: Optional[int] = None
+        pre_identity = None
         pre_hash: Optional[str] = None
         try:
             st_before = os.stat(file_path)
             pre_size = st_before.st_size
             pre_mtime = st_before.st_mtime_ns
+            pre_identity = (st_before.st_dev, st_before.st_ino)
             from .cache import compute_mini_hash
 
             pre_hash = compute_mini_hash(file_path, pre_size)
@@ -195,6 +225,7 @@ class MediaProbe:
                 and pre_mtime is not None
                 and st_after.st_size == pre_size
                 and st_after.st_mtime_ns == pre_mtime
+                and (st_after.st_dev, st_after.st_ino) == pre_identity
             ):
                 probe_cache.put(
                     file_path,

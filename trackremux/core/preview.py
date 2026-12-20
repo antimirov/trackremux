@@ -13,6 +13,8 @@ class MediaPreview:
     _extract_process: Optional[subprocess.Popen] = None
     _temp_dir: Optional[str] = None
     _current_wav_path: Optional[str] = None
+    _extracted_paths: set = set()  # extracted snippets not yet played/removed
+    _generation: int = 0  # bumped by stop() to invalidate in-flight work
 
     @classmethod
     def _ensure_temp_dir(cls) -> str:
@@ -67,6 +69,8 @@ class MediaPreview:
         if codec_type != "audio":
             return None
 
+        with MediaPreview._lock:
+            generation = MediaPreview._generation
         temp_dir = MediaPreview._ensure_temp_dir()
         fd, output_path = tempfile.mkstemp(
             dir=temp_dir,
@@ -97,12 +101,28 @@ class MediaPreview:
 
         proc: Optional[subprocess.Popen] = None
         try:
-            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            proc = subprocess.Popen(
+                cmd, stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
             with MediaPreview._lock:
-                MediaPreview._extract_process = proc
+                stale = generation != MediaPreview._generation
+                if not stale:
+                    MediaPreview._extract_process = proc
+            if stale:
+                # stop() ran while ffmpeg was starting and could not see
+                # this process yet; do not leak it or the snippet.
+                MediaPreview._terminate_proc(proc)
+                MediaPreview._remove_file(output_path)
+                return None
             returncode = proc.wait(timeout=60)
             if returncode == 0 and os.path.exists(output_path):
-                return output_path
+                with MediaPreview._lock:
+                    if generation == MediaPreview._generation:
+                        MediaPreview._extracted_paths.add(output_path)
+                        return output_path
+                MediaPreview._remove_file(output_path)
+                return None
         except subprocess.TimeoutExpired:
             MediaPreview._terminate_proc(proc)
         except OSError:
@@ -121,16 +141,23 @@ class MediaPreview:
         """
         Plays the WAV file using afplay (Mac) or ffplay -nodisp.
         """
+        with MediaPreview._lock:
+            # Claim our snippet so stop() below does not delete it.
+            MediaPreview._extracted_paths.discard(wav_path)
         MediaPreview.stop()
+        with MediaPreview._lock:
+            generation = MediaPreview._generation
         proc: Optional[subprocess.Popen] = None
         try:
             proc = subprocess.Popen(
-                ["afplay", wav_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+                ["afplay", wav_path], stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
         except OSError:
             try:
                 proc = subprocess.Popen(
                     ["ffplay", "-nodisp", "-autoexit", "-v", "quiet", wav_path],
+                    stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                 )
@@ -139,21 +166,32 @@ class MediaPreview:
                 return
 
         with MediaPreview._lock:
-            MediaPreview._current_wav_path = wav_path
-            MediaPreview._current_process = proc
+            stale = generation != MediaPreview._generation
+            if not stale:
+                MediaPreview._current_wav_path = wav_path
+                MediaPreview._current_process = proc
+        if stale:
+            MediaPreview._terminate_proc(proc)
+            MediaPreview._remove_file(wav_path)
 
     @staticmethod
     def stop() -> None:
         with MediaPreview._lock:
+            MediaPreview._generation += 1
             play_proc = MediaPreview._current_process
             extract_proc = MediaPreview._extract_process
             wav_path = MediaPreview._current_wav_path
+            extracted = list(MediaPreview._extracted_paths)
+            MediaPreview._extracted_paths.clear()
             MediaPreview._current_process = None
             MediaPreview._extract_process = None
             MediaPreview._current_wav_path = None
         MediaPreview._terminate_proc(extract_proc)
         MediaPreview._terminate_proc(play_proc)
         MediaPreview._remove_file(wav_path)
+        for path in extracted:
+            if path != wav_path:
+                MediaPreview._remove_file(path)
 
 
 atexit.register(MediaPreview.cleanup)

@@ -15,6 +15,10 @@ def _history_dir() -> str:
     xdg = os.environ.get("XDG_DATA_HOME", os.path.join(os.path.expanduser("~"), ".local", "share"))
     d = os.path.join(xdg, "trackremux")
     os.makedirs(d, exist_ok=True)
+    try:
+        os.chmod(d, 0o700)
+    except OSError:
+        pass
     return d
 
 
@@ -30,53 +34,53 @@ def save_command(cmd: list, source_file: str, output_file: str) -> None:
         timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         cmd_str = shlex.join(str(part) for part in cmd)
         entry = f"[{timestamp}] {source_file} → {output_file}\n{cmd_str}\n\n"
-        with open(log_path, "a", encoding="utf-8") as f:
+        fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.chmod(log_path, 0o600)
+        except OSError:
+            pass
+        with os.fdopen(fd, "a", encoding="utf-8") as f:
             f.write(entry)
     except Exception:
         pass  # Never crash the UI over logging
 
 
+CLIPBOARD_TIMEOUT_SECONDS = 2.0
+
+
+def _try_clipboard(argv: list, text: str) -> bool:
+    try:
+        p = subprocess.Popen(
+            argv, stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+    except (FileNotFoundError, OSError):
+        return False
+    try:
+        p.communicate(input=text.encode("utf-8"), timeout=CLIPBOARD_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        # A wedged clipboard tool must not hang the UI.
+        try:
+            p.kill()
+            p.wait(timeout=1.0)
+        except Exception:
+            pass
+        return False
+    return p.returncode == 0
+
+
 def copy_to_clipboard(text: str) -> bool:
     """
     Copy text to clipboard. Returns True on success.
-    Supports macOS (pbcopy) and Linux (xclip / xsel / wl-copy).
+    Supports macOS (pbcopy) and Linux (wl-copy / xclip / xsel).
+    Each tool gets a short timeout so a hung helper cannot freeze the UI.
     """
-    # macOS
-    try:
-        p = subprocess.Popen(["pbcopy"], stdin=subprocess.PIPE)
-        p.communicate(input=text.encode("utf-8"))
-        if p.returncode == 0:
+    for argv in (
+        ["pbcopy"],
+        ["wl-copy"],
+        ["xclip", "-selection", "clipboard"],
+        ["xsel", "--clipboard", "--input"],
+    ):
+        if _try_clipboard(argv, text):
             return True
-    except FileNotFoundError:
-        pass
-
-    # Wayland
-    try:
-        p = subprocess.Popen(["wl-copy"], stdin=subprocess.PIPE)
-        p.communicate(input=text.encode("utf-8"))
-        if p.returncode == 0:
-            return True
-    except FileNotFoundError:
-        pass
-
-    # X11 xclip
-    try:
-        p = subprocess.Popen(
-            ["xclip", "-selection", "clipboard"], stdin=subprocess.PIPE
-        )
-        p.communicate(input=text.encode("utf-8"))
-        if p.returncode == 0:
-            return True
-    except FileNotFoundError:
-        pass
-
-    # X11 xsel
-    try:
-        p = subprocess.Popen(["xsel", "--clipboard", "--input"], stdin=subprocess.PIPE)
-        p.communicate(input=text.encode("utf-8"))
-        if p.returncode == 0:
-            return True
-    except FileNotFoundError:
-        pass
-
     return False
