@@ -146,6 +146,38 @@ Jump straight into the track editor for a specific file:
 trackremux "My Movie.mkv"
 ```
 
+### Non-Interactive CLI Mode (Scripts & AI Agents)
+When invoked without a TTY (e.g. piped or run by an AI agent), `trackremux` prints a warning to `stderr`, displays CLI help, and exits with status `2` instead of launching `curses`. Run `trackremux --cli` or any subcommand directly (all subcommands support `--json` / `--format json`):
+
+```bash
+# Scan, filter, and sort a folder by audio size (DTS/DTS-HD only)
+trackremux scan /path/to/movies --sort audio_size --filter dts --json
+
+# Filter all HD audio codecs (TrueHD, PCM, DTS, FLAC) and sort by audio track count
+trackremux scan /path/to/movies --sort tracks --filter hd --recursive
+
+# Inspect streams (including sibling external tracks)
+trackremux inspect "My Movie.mkv" --include-external --json
+
+# Edit, reorder, retag languages/titles, condition HD audio, or dry-run
+trackremux remux "My Movie.mkv" --keep 1,2 --order 0,2,1 --set-lang 2=rus --convert-audio --dry-run --json
+
+# Batch template remux across a directory
+trackremux remux /path/to/show --batch --apply-profile --mode remote --dry-run
+
+# Detect batches, discover/align donor tracks, manage profiles & queue, clean up
+trackremux batches /path/to/show --json
+trackremux donor "My Movie.mkv" /path/to/library --analyze --json
+trackremux profile show --json
+trackremux profile set --keep-langs eng,rus --prefer-ac3-over-hd true
+trackremux queue list --json
+trackremux queue run
+trackremux cleanup /path/to/library --json
+```
+
+#### AI Agent Skill (`SKILL.md`)
+A ready-to-use agent skill is included at [`skills/trackremux/SKILL.md`](skills/trackremux/SKILL.md). To install it for your agent, copy or symlink `skills/trackremux/` into `.agents/skills/trackremux/` (project-scoped) or `~/.gemini/config/skills/trackremux/` (global).
+
 ---
 
 ## ⌨️ Keyboard Controls
@@ -199,7 +231,7 @@ See [ROADMAP.md](ROADMAP.md) for the full feature roadmap. Highlights:
 
 Releases are automated via GitHub Actions using `uv`:
 
-- **CI** ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)): Runs on pushes to all branches (`**`), all pull requests, and manual `workflow_dispatch`, verifying compilation (`compileall`), linting (`ruff` + `flake8`), type checking (`ty` + `mypy`), unit tests, CLI startup (`--version`), `uv build`, and isolated wheel installation.
+- **CI** ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)): Runs on pushes to all branches (`**`), all pull requests, and manual `workflow_dispatch`, verifying compilation (`compileall`), linting (`ruff` + `flake8`), type checking (`ty` + `mypy`), unit tests, CLI startup (`--version`, `--cli`), `uv build`, and isolated wheel installation.
 - **Release** ([`.github/workflows/release.yml`](.github/workflows/release.yml)): Triggers on `v*` tag pushes (or manual `workflow_dispatch`), verifies that the tag matches `pyproject.toml`, builds the wheel and sdist with `uv build`, publishes to PyPI with `uv publish` (using `UV_PUBLISH_USERNAME` and `UV_PUBLISH_PASSWORD` repository secrets), and creates/updates the GitHub Release with `CHANGELOG.md` notes and `dist/*` artifacts.
 
 To cut a new release:
