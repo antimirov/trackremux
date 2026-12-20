@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.15.2] - 2026-12-20
+
+### Added
+- **Bundled `SKILL.md` & `trackremux skill` Command** (`#41`): Packaged `trackremux/skill/SKILL.md` as package data in wheels and sdists (verified byte-for-byte against `skills/trackremux/SKILL.md` by unit tests). Added `trackremux skill` to print the bundled markdown (`--json` wraps it in JSON), `--install {hermes,agents,gemini,claude}` to install into standard agent skill directories, and `--dir DIR` for custom targets. Updated the non-interactive TTY warning and `README.md` accordingly.
+
 ## [0.15.1] - 2026-12-20
 
 ### Fixed
