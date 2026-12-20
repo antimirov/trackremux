@@ -981,7 +981,13 @@ def _cmd_queue(args: argparse.Namespace) -> int:
         return 0
 
     if action == "remove":
-        qm.remove_task(args.task_id)
+        removed = qm.remove_task(args.task_id, allow_prefix=True)
+        if not removed:
+            print(
+                f"Error: Task '{args.task_id}' not found, ambiguous, or currently running.",
+                file=sys.stderr,
+            )
+            return 1
         if _wants_json(args):
             _emit_json({"removed": args.task_id})
         else:
@@ -997,21 +1003,11 @@ def _cmd_queue(args: argparse.Namespace) -> int:
         return 0
 
     if action == "retry":
-        failed = qm.get_tasks("failed")
-        for task in failed:
-            qm.update_task_status(task.id, "pending")
-            task.error_message = None
-        if failed:
-            # Ensure cleared error_message is persisted as well
-            qm.load()
-            for task in qm.get_tasks("pending"):
-                if task.id in {f.id for f in failed}:
-                    task.error_message = None
-            qm.save()
+        requeued = qm.retry_failed_tasks()
         if _wants_json(args):
-            _emit_json({"requeued": len(failed)})
+            _emit_json({"requeued": requeued})
         else:
-            print(f"Re-queued {len(failed)} failed task(s).")
+            print(f"Re-queued {requeued} failed task(s).")
         return 0
 
     if action == "run":

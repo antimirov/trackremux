@@ -6,7 +6,12 @@ from typing import Optional
 from ..tui.progress import atomic_finalize, resolve_output_path, resolve_staging_path
 from .converter import MediaConverter
 from .history import save_command
-from .queue import QueuedTask, QueueManager
+from .queue import (
+    QueuedTask,
+    QueueManager,
+    register_active_task,
+    unregister_active_task,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +30,7 @@ class QueueWorker:
         self.percent = 0
         self.status_line = ""
         self.total_frames = 0
+        self._finalizing = threading.Event()
 
     def start(self):
         if self._thread and self._thread.is_alive():
@@ -60,7 +66,8 @@ class QueueWorker:
                     pass
 
         if self._thread and self._thread.is_alive():
-            self._thread.join(timeout=3.0)
+            join_timeout = 30.0 if self._finalizing.is_set() else 3.0
+            self._thread.join(timeout=join_timeout)
 
     def is_running(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
@@ -78,8 +85,11 @@ class QueueWorker:
         self.current_task = task
         self.percent = 0
         self.status_line = "Starting..."
-        self.qm.update_task_status(task.id, "running")
+        register_active_task(task.id)
+        if task.status != "running":
+            self.qm.update_task_status(task.id, "running")
 
+        completed_callback = None
         try:
             media_file = task.get_media_file()
             output_mode = task.get_output_mode()
@@ -118,20 +128,37 @@ class QueueWorker:
                 return
 
             if success:
-                atomic_finalize(staging_output, output_path, output_mode)
+                self._finalizing.set()
+                try:
+                    atomic_finalize(staging_output, output_path, output_mode)
+                finally:
+                    self._finalizing.clear()
                 save_command(last_cmd, media_file.path, output_path)
+                task.status = "completed"
                 self.qm.update_task_status(task.id, "completed")
-                if self.on_task_completed:
-                    self.on_task_completed(task)
+                completed_callback = self.on_task_completed
             else:
+                task.status = "failed"
                 self.qm.update_task_status(task.id, "failed", f"Process exited with code {returncode}")
 
+        except KeyboardInterrupt:
+            task.status = "pending"
+            self.qm.update_task_status(task.id, "pending")
+            raise
         except Exception as e:
             logger.error(f"Task {task.id} failed: {e}")
+            task.status = "failed"
             self.qm.update_task_status(task.id, "failed", str(e))
         finally:
+            unregister_active_task(task.id)
             self.current_task = None
             self.current_process = None
+
+        if completed_callback is not None:
+            try:
+                completed_callback(task)
+            except Exception as cb_err:
+                logger.error(f"on_task_completed callback failed for {task.id}: {cb_err}")
 
     def _update_progress(self, line: str, duration: float, estimated_size_mb: float = 0.0):
         if not line:
