@@ -129,6 +129,53 @@ def _is_transient_io_error(returncode: int, error_detail: Optional[str]) -> bool
     return any(kw in lower for kw in _TRANSIENT_IO_KEYWORDS)
 
 
+def validate_task_output(task, media_file, output_mode, output_path: str) -> None:
+    """Re-validate a persisted task's output target at execution time.
+
+    The queue file is durable state that may be stale or hand-edited, so the
+    worker must not blindly trust output_path/mode: an inconsistent pair
+    (e.g. non-overwrite mode pointing at the source, overwrite pointing
+    elsewhere, a relative path resolved against an unknown CWD, or a
+    non-MKV extension the muxer would interpret as another container)
+    fails the task instead of writing somewhere unintended.
+    """
+    source = os.path.abspath(media_file.path)
+    if task.output_path is not None and not os.path.isabs(task.output_path):
+        raise ValueError(
+            f"Refusing task with relative output_path {task.output_path!r}; "
+            "re-enqueue it so the output is recorded as an absolute path."
+        )
+    for field_name in ("batch_dir", "local_cwd"):
+        value = getattr(task, field_name, None)
+        if value is not None and not os.path.isabs(value):
+            raise ValueError(f"Refusing task with relative {field_name} {value!r}.")
+    if not os.path.isabs(output_path):
+        raise ValueError(f"Refusing non-absolute output path {output_path!r}.")
+    same_as_source = os.path.realpath(output_path) == os.path.realpath(source)
+    if output_mode == OutputMode.OVERWRITE:
+        if not same_as_source:
+            raise ValueError(
+                "Refusing overwrite task whose output does not match its source: "
+                f"{output_path} != {source}"
+            )
+    else:
+        if same_as_source:
+            raise ValueError(
+                "Refusing non-overwrite task whose output would replace its "
+                f"source: {output_path}"
+            )
+        if os.path.splitext(output_path)[1].lower() != ".mkv":
+            raise ValueError(
+                f"Refusing output with non-MKV extension: {output_path}"
+            )
+        if os.path.isdir(output_path) and not os.path.islink(output_path):
+            raise ValueError(f"Output path is a directory: {output_path}")
+        if os.path.lexists(output_path):
+            raise FileExistsError(
+                f"Output already exists, refusing to replace it: {output_path}"
+            )
+
+
 class QueueWorker:
     """Background worker that processes pending tasks in the queue."""
     def __init__(self, queue_manager: QueueManager):
@@ -234,6 +281,10 @@ class QueueWorker:
                 output_path = os.path.join(task.local_cwd, f"converted_{base_name}.mkv")
             else:
                 output_path = resolve_output_path(media_file, output_mode)
+            validate_task_output(task, media_file, output_mode, output_path)
+            for warning in MediaConverter.track_warnings(media_file):
+                logger.warning("Task %s: %s", task.id, warning)
+                self.status_line = f"Warning: {warning}"
             estimated_size_mb = (
                 MediaConverter.estimate_output_size(media_file, task.convert_audio) / 1024 / 1024
             )

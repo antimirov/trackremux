@@ -383,7 +383,7 @@ class CLISubcommandsTests(unittest.TestCase):
         os.makedirs(trash)
         with open(os.path.join(trash, "old.bak"), "wb") as fh:
             fh.write(b"12345")
-        rc, out, _ = self._run(["cleanup", self.tmpdir, "--json"])
+        rc, out, _ = self._run(["cleanup", self.tmpdir, "--yes", "--json"])
         self.assertEqual(rc, 0)
         cln = json.loads(out)
         self.assertEqual(cln["removed"], 1)

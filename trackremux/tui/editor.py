@@ -1185,8 +1185,17 @@ class TrackEditor:
                 self._open_donor_overlay()
 
     def _on_save_pressed(self):
-        """Called when [S] is pressed. Shows output mode dialog once per session."""
-        if not self.app.settings.output_mode_chosen:
+        """Called when [S] is pressed.
+
+        The output-mode dialog is shown once per session for local/remote,
+        but OVERWRITE is destructive and in-place, so it is re-confirmed on
+        every save (including every batch) instead of silently sticking for
+        the rest of the session.
+        """
+        if (
+            not self.app.settings.output_mode_chosen
+            or self.app.settings.output_mode == OutputMode.OVERWRITE
+        ):
             self.showing_output_dialog = True
         else:
             self._start_conversion()

@@ -77,6 +77,7 @@ class MediaPreview:
 
         cmd = [
             "ffmpeg",
+            "-nostdin",
             "-v",
             "quiet",
             "-y",
@@ -97,7 +98,9 @@ class MediaPreview:
 
         proc: Optional[subprocess.Popen] = None
         try:
-            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            proc = subprocess.Popen(
+                cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            )
             with MediaPreview._lock:
                 MediaPreview._extract_process = proc
             returncode = proc.wait(timeout=60)
@@ -125,12 +128,16 @@ class MediaPreview:
         proc: Optional[subprocess.Popen] = None
         try:
             proc = subprocess.Popen(
-                ["afplay", wav_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+                ["afplay", wav_path],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
             )
         except OSError:
             try:
                 proc = subprocess.Popen(
                     ["ffplay", "-nodisp", "-autoexit", "-v", "quiet", wav_path],
+                    stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                 )

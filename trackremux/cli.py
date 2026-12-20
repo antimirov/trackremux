@@ -272,19 +272,114 @@ def find_cleanup_targets(root: str) -> tuple[list[dict[str, Any]], int]:
     return target_dirs, total_bytes
 
 
-def run_cleanup(root: str, *, as_json: bool = False) -> int:
-    """Remove leftover trackremux trash and empty staging directories under root."""
+def run_cleanup(
+    root: str,
+    *,
+    as_json: bool = False,
+    dry_run: bool = False,
+    assume_yes: bool = False,
+) -> int:
+    """Remove leftover trackremux trash and empty staging directories under root.
+
+    Deletion is destructive and recursive, so it requires explicit consent:
+    --yes, or an interactive confirmation prompt. --dry-run only lists what
+    would be removed. Non-interactive/JSON runs without --yes refuse.
+    """
     target_dirs, total_bytes = find_cleanup_targets(root)
     if not target_dirs:
         if as_json:
-            _emit_json({"root": root, "found": 0, "removed": 0, "freed_bytes": 0, "directories": []})
+            _emit_json(
+                {
+                    "root": root,
+                    "found": 0,
+                    "removed": 0,
+                    "freed_bytes": 0,
+                    "dry_run": dry_run,
+                    "directories": [],
+                }
+            )
         else:
             print("No leftover trackremux directories found.")
         return 0
 
     size_mb = total_bytes / 1024 / 1024
+    noun = "directory" if len(target_dirs) == 1 else "directories"
+
+    if dry_run:
+        if as_json:
+            _emit_json(
+                {
+                    "root": root,
+                    "found": len(target_dirs),
+                    "removed": 0,
+                    "freed_bytes": 0,
+                    "dry_run": True,
+                    "directories": [
+                        {
+                            "path": str(e["path"]),
+                            "size_bytes": int(e["size"]),
+                            "file_count": len(e["files"]),
+                            "removed": False,
+                            "error": None,
+                        }
+                        for e in target_dirs
+                    ],
+                }
+            )
+        else:
+            print(f"Found {len(target_dirs)} {noun} ({size_mb:.1f} MB). Dry run, nothing removed:")
+            for entry in target_dirs:
+                print(f"  Would remove: {entry['path']}  ({int(entry['size']) / 1024 / 1024:.1f} MB)")
+        return 0
+
+    if not assume_yes:
+        interactive = False
+        try:
+            interactive = bool(sys.stdin.isatty() and sys.stdout.isatty())
+        except Exception:
+            interactive = False
+        confirmed = False
+        if interactive and not as_json:
+            print(f"Found {len(target_dirs)} {noun} ({size_mb:.1f} MB):")
+            for entry in target_dirs:
+                print(f"  {entry['path']}  ({int(entry['size']) / 1024 / 1024:.1f} MB)")
+            try:
+                answer = input("Permanently delete these directories? [y/N] ")
+            except (EOFError, KeyboardInterrupt):
+                answer = ""
+            confirmed = answer.strip().lower() in ("y", "yes")
+        if not confirmed:
+            message = (
+                "Cleanup aborted: deletion requires confirmation. "
+                "Re-run with --yes to delete, or --dry-run to preview."
+            )
+            if as_json:
+                _emit_json(
+                    {
+                        "root": root,
+                        "found": len(target_dirs),
+                        "removed": 0,
+                        "freed_bytes": 0,
+                        "dry_run": False,
+                        "aborted": True,
+                        "error": message,
+                        "directories": [
+                            {
+                                "path": str(e["path"]),
+                                "size_bytes": int(e["size"]),
+                                "file_count": len(e["files"]),
+                                "removed": False,
+                                "error": None,
+                            }
+                            for e in target_dirs
+                        ],
+                    }
+                )
+            else:
+                print(message, file=sys.stderr)
+            return 1
+
     if not as_json:
-        noun = "directory" if len(target_dirs) == 1 else "directories"
         print(f"Found {len(target_dirs)} {noun} ({size_mb:.1f} MB). Cleaning up...")
 
     removed = 0
@@ -324,6 +419,7 @@ def run_cleanup(root: str, *, as_json: bool = False) -> int:
                 "found": len(target_dirs),
                 "removed": removed,
                 "freed_bytes": freed_bytes,
+                "dry_run": False,
                 "directories": results,
             }
         )
@@ -666,6 +762,11 @@ def _cmd_remux(args: argparse.Namespace) -> int:
     files = _resolve_remux_inputs(args.files, batch=args.batch)
     if args.dry_run and args.enqueue:
         raise ValueError("--dry-run cannot be combined with --enqueue.")
+    if getattr(args, "overwrite_existing", False) and args.enqueue:
+        raise ValueError(
+            "--overwrite-existing cannot be combined with --enqueue; "
+            "delete the existing output first or remux synchronously."
+        )
     if args.output is not None:
         if not args.output.strip():
             raise ValueError("--output path cannot be empty.")
@@ -801,10 +902,52 @@ def _cmd_remux(args: argparse.Namespace) -> int:
                 f"both resolve to '{output_path}'."
             )
         seen_outputs[norm_out] = media.path
+        if (
+            output_mode != OutputMode.OVERWRITE
+            and os.path.lexists(output_path)
+            and not args.dry_run
+            and not getattr(args, "overwrite_existing", False)
+        ):
+            raise ValueError(
+                f"Output already exists: '{output_path}'. Refusing to replace it; "
+                "delete it first or pass --overwrite-existing."
+            )
         planned_outputs.append((media, output_path))
 
     if args.enqueue:
         qm = QueueManager()
+        queued_outputs: dict[str, str] = {}
+        for queued in qm.get_tasks():
+            if queued.status not in ("pending", "running"):
+                continue
+            try:
+                queued_media = queued.get_media_file()
+                queued_mode = queued.get_output_mode()
+                if queued.output_path:
+                    queued_out = os.path.abspath(queued.output_path)
+                elif queued.batch_dir:
+                    queued_out = resolve_batch_output_path(
+                        queued_media, queued_mode, queued.batch_dir, create_dir=False
+                    )
+                elif queued_mode == OutputMode.LOCAL and queued.local_cwd:
+                    base_name = os.path.splitext(queued_media.filename)[0]
+                    queued_out = os.path.join(
+                        queued.local_cwd, f"converted_{base_name}.mkv"
+                    )
+                else:
+                    queued_out = resolve_output_path(queued_media, queued_mode)
+            except Exception:
+                continue
+            queued_outputs[os.path.realpath(queued_out)] = queued_media.path
+        for media, output_path in planned_outputs:
+            collision_source = queued_outputs.get(os.path.realpath(output_path))
+            if collision_source is not None and os.path.realpath(
+                collision_source
+            ) != os.path.realpath(media.path):
+                raise ValueError(
+                    f"Output path collision with queued task: '{collision_source}' "
+                    f"and '{media.path}' both resolve to '{output_path}'."
+                )
         for media, output_path in planned_outputs:
             if qm.has_pending_task(media.path):
                 results.append(
@@ -874,7 +1017,16 @@ def _cmd_remux(args: argparse.Namespace) -> int:
             ],
             "command": cmd,
             "command_shell": shlex.join(cmd),
+            "output_exists": bool(
+                output_mode != OutputMode.OVERWRITE and os.path.lexists(output_path)
+            ),
+            "warnings": MediaConverter.track_warnings(media),
         }
+        if entry["output_exists"] and not getattr(args, "overwrite_existing", False):
+            entry["warnings"] = entry["warnings"] + [
+                f"Output already exists: {output_path} "
+                "(a real run would refuse without --overwrite-existing)"
+            ]
 
         if args.dry_run:
             entry["status"] = "dry_run"
@@ -900,7 +1052,19 @@ def _cmd_remux(args: argparse.Namespace) -> int:
         entry["command_shell"] = shlex.join(last_cmd)
 
         if success:
-            atomic_finalize(staging_path, output_path, output_mode)
+            try:
+                atomic_finalize(
+                    staging_path,
+                    output_path,
+                    output_mode,
+                    allow_existing=bool(getattr(args, "overwrite_existing", False)),
+                )
+            except Exception as finalize_err:
+                failed = True
+                entry["status"] = "failed"
+                entry["error"] = str(finalize_err)
+                results.append(entry)
+                continue
             save_command(last_cmd, media.path, output_path)
             try:
                 final_size = os.path.getsize(output_path)
@@ -925,6 +1089,8 @@ def _cmd_remux(args: argparse.Namespace) -> int:
                 print(f"  Estimated size: {format_size_bytes(r['estimated_size_bytes'])}")
                 print(f"  Enabled tracks: {len(r['enabled_tracks'])}")
                 print(f"  Command: {r['command_shell']}")
+                for warning in r.get("warnings", []):
+                    print(f"  Warning: {warning}", file=sys.stderr)
             elif r["status"] == "completed":
                 saved_mb = r["saved_bytes"] / 1024 / 1024
                 print(
@@ -1206,7 +1372,12 @@ def _cmd_cleanup(args: argparse.Namespace) -> int:
     if not os.path.isdir(cleanup_path):
         print(f"Error: '{cleanup_path}' is not a directory.", file=sys.stderr)
         return 1
-    return run_cleanup(cleanup_path, as_json=_wants_json(args))
+    return run_cleanup(
+        cleanup_path,
+        as_json=_wants_json(args),
+        dry_run=bool(getattr(args, "dry_run", False)),
+        assume_yes=bool(getattr(args, "yes", False)),
+    )
 
 
 def load_skill_markdown() -> str:
@@ -1418,6 +1589,15 @@ def build_cli_parser(prog: str = "trackremux") -> argparse.ArgumentParser:
         action="store_true",
         help="Add job(s) to persistent queue instead of running synchronously",
     )
+    p_rmx.add_argument(
+        "--overwrite-existing",
+        action="store_true",
+        help=(
+            "Allow replacing an existing output file in local/remote/--output "
+            "mode (displaced file is kept in .trackremux_trash). Without this, "
+            "an existing output is refused. Not valid with --enqueue."
+        ),
+    )
     p_rmx.add_argument("--force", action="store_true", help="Bypass probe cache and re-probe")
     _add_format_args(p_rmx)
     p_rmx.set_defaults(handler=_cmd_remux)
@@ -1508,6 +1688,17 @@ def build_cli_parser(prog: str = "trackremux") -> argparse.ArgumentParser:
         help="Remove leftover .trackremux_trash and .trackremux_staging directories",
     )
     p_cln.add_argument("path", nargs="?", default=".", help="Root directory to clean")
+    p_cln.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="List directories that would be removed without deleting anything",
+    )
+    p_cln.add_argument(
+        "-y",
+        "--yes",
+        action="store_true",
+        help="Delete without confirmation (required for non-interactive/JSON runs)",
+    )
     _add_format_args(p_cln)
     p_cln.set_defaults(handler=_cmd_cleanup)
 

@@ -182,7 +182,7 @@ class LowFixesTests(unittest.TestCase):
         trash_dir = os.path.join(self.tmpdir, ".trackremux_trash")
         os.makedirs(trash_dir, exist_ok=True)
         os.symlink(os.path.join(self.tmpdir, "missing_target"), os.path.join(trash_dir, "dangling.mkv"))
-        do_cleanup(self.tmpdir)
+        do_cleanup(self.tmpdir, assume_yes=True)
         self.assertFalse(os.path.exists(trash_dir))
 
 

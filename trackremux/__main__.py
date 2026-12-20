@@ -32,9 +32,9 @@ def is_interactive_terminal() -> bool:
         return False
 
 
-def do_cleanup(root: str) -> None:
-    """Find and remove all .trackremux_trash and empty .trackremux_staging directories."""
-    run_cleanup(root, as_json=False)
+def do_cleanup(root: str, *, dry_run: bool = False, assume_yes: bool = False) -> int:
+    """Remove .trackremux_trash/empty .trackremux_staging dirs (confirmation-gated)."""
+    return run_cleanup(root, as_json=False, dry_run=dry_run, assume_yes=assume_yes)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> None:
@@ -90,6 +90,17 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         help="Find and delete leftover .trackremux_trash and .trackremux_staging directories under PATH",
     )
     parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="With --cleanup: list directories that would be removed, delete nothing",
+    )
+    parser.add_argument(
+        "-y",
+        "--yes",
+        action="store_true",
+        help="With --cleanup: delete without confirmation",
+    )
+    parser.add_argument(
         "--cli",
         action="store_true",
         help="Show non-interactive CLI subcommand help without launching the TUI",
@@ -105,8 +116,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         if not os.path.isdir(cleanup_path):
             print(f"Error: '{cleanup_path}' is not a directory.")
             sys.exit(1)
-        do_cleanup(cleanup_path)
-        return
+        sys.exit(do_cleanup(cleanup_path, dry_run=args.dry_run, assume_yes=args.yes))
 
     if not is_interactive_terminal():
         print(

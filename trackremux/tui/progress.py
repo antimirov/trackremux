@@ -86,12 +86,23 @@ def resolve_staging_path(output_path: str) -> str:
     return os.path.join(staging_dir, f"{stem}{unique_suffix}{ext}")
 
 
-def atomic_finalize(staging_path: str, final_path: str, output_mode: OutputMode) -> None:
+def atomic_finalize(
+    staging_path: str,
+    final_path: str,
+    output_mode: OutputMode,
+    *,
+    allow_existing: bool = False,
+):
     """
     Move the staged file to its final destination atomically.
 
     OVERWRITE mode: move original to .trackremux_trash/, then rename staged.
-    Other modes: simply rename staged → final.
+    The trash copy is KEPT for recovery (see README); `trackremux cleanup`
+    removes it. Returns the trash path, or None when nothing was displaced.
+
+    Other modes: rename staged → final, but refuse to replace an existing
+    final file unless allow_existing=True (the displaced file then also goes
+    to .trackremux_trash/ and is kept).
 
     On EXDEV (cross-volume), copies into a temp file in the destination directory
     and atomically replaces final_path, avoiding partial overwrites.
@@ -135,8 +146,17 @@ def atomic_finalize(staging_path: str, final_path: str, output_mode: OutputMode)
                                 pass
                 raise
 
+    if (
+        output_mode != OutputMode.OVERWRITE
+        and not allow_existing
+        and os.path.lexists(final_path)
+    ):
+        raise FileExistsError(
+            f"Output already exists, refusing to replace it: {final_path}"
+        )
+
     trash_path = None
-    if output_mode == OutputMode.OVERWRITE and os.path.lexists(final_path):
+    if os.path.lexists(final_path):
         # Move original to trash temporarily with unique name (same volume → instant rename)
         trash_dir = os.path.join(os.path.dirname(final_path), TRASH_DIR)
         os.makedirs(trash_dir, exist_ok=True)
@@ -161,20 +181,8 @@ def atomic_finalize(staging_path: str, final_path: str, output_mode: OutputMode)
                     pass
         raise
 
-    # Auto-delete trash — the swap succeeded so the original is no longer needed
-    if trash_path and os.path.exists(trash_path):
-        try:
-            os.remove(trash_path)
-        except OSError:
-            pass
-    # Remove trash dir if now empty
-    if trash_path:
-        trash_dir = os.path.dirname(trash_path)
-        try:
-            if os.path.isdir(trash_dir) and not os.listdir(trash_dir):
-                os.rmdir(trash_dir)
-        except OSError:
-            pass
+    # The displaced original stays in .trackremux_trash/ for recovery, as the
+    # README promises; `trackremux cleanup` is the explicit way to remove it.
 
     # Clean up empty staging directory
     staging_dir = os.path.dirname(staging_path)
@@ -183,6 +191,8 @@ def atomic_finalize(staging_path: str, final_path: str, output_mode: OutputMode)
             os.rmdir(staging_dir)
     except OSError:
         pass
+
+    return trash_path
 
 
 class ProgressView:
