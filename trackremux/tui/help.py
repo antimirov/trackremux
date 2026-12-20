@@ -163,6 +163,8 @@ Each row shows a summary like: [OVR|COPY] v:1 a:5→2 (eng,ukr) s:4→2 10.0G→
 [ NOTES ]
 - Quitting or pausing resets the active job to PENDING and removes its
   staging file; ffmpeg restarts that file from 0% when resumed.
+- Transient SMB/I/O failures (e.g. exit code 251 / EIO) automatically
+  retry up to 2 times with short backoff before marking [FAILED].
 
 [ KEYBOARD SHORTCUTS ]
 - UP / DOWN:    Navigate queued jobs.

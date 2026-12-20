@@ -183,7 +183,20 @@ class QueueSafetyTests(unittest.TestCase):
         self.assertEqual(qm.get_tasks()[0].id, t1.id)
         self.assertEqual(qm.get_tasks()[0].status, "running")
 
-    def test_worker_captures_last_ffmpeg_error_line(self):
+    def test_worker_captures_real_error_and_retries_transient_io(self):
+        from trackremux.core.worker import MAX_IO_RETRIES, _extract_ffmpeg_error
+
+        self.assertEqual(
+            _extract_ffmpeg_error(
+                [
+                    "Error submitting packet to muxer: Input/output error",
+                    "[out#0/matroska @ 0x7b550e1800] video:3061692KiB audio:442912KiB muxing overhead: unknown",
+                    "Conversion failed!",
+                ]
+            ),
+            "Error submitting packet to muxer: Input/output error",
+        )
+
         src = os.path.join(self.tmpdir, "movie.mkv")
         out_file = os.path.join(self.tmpdir, "converted_movie.mkv")
         with open(src, "wb") as fh:
@@ -191,8 +204,11 @@ class QueueSafetyTests(unittest.TestCase):
         qm = QueueManager(queue_file_path=self.qpath)
         task = qm.add_task(_make_media(src), OutputMode.LOCAL, False)
         worker = QueueWorker(qm)
+        calls = 0
 
-        def fake_run(*_args, on_attempt_start=None, on_line=None, **_kwargs):
+        def fake_always_eio(*_args, on_attempt_start=None, on_line=None, **_kwargs):
+            nonlocal calls
+            calls += 1
             if on_attempt_start:
                 on_attempt_start(None, ["ffmpeg"], "copy")
             if on_line:
@@ -201,29 +217,115 @@ class QueueSafetyTests(unittest.TestCase):
                     "frame=42",
                     "progress=continue",
                     "Error submitting packet to muxer: Input/output error",
+                    "[out#0/matroska @ 0x7b550e1800] video:100KiB muxing overhead: unknown",
                     "Conversion failed!",
                 ):
                     on_line(line + "\n")
             return False, 251, ["ffmpeg"], False
 
         with (
+            mock.patch.object(worker._stop_event, "wait", return_value=False) as mock_wait,
             mock.patch("trackremux.core.worker.resolve_output_path", return_value=out_file),
             mock.patch(
                 "trackremux.core.worker.resolve_staging_path", return_value=out_file + ".tmp"
             ),
             mock.patch(
                 "trackremux.core.worker.MediaConverter.run_with_fallback",
-                side_effect=fake_run,
+                side_effect=fake_always_eio,
             ),
         ):
             worker._process_task(task)
 
+        self.assertEqual(calls, MAX_IO_RETRIES + 1)
+        self.assertEqual(mock_wait.call_count, MAX_IO_RETRIES)
         failed = next(t for t in qm.get_tasks() if t.id == task.id)
         self.assertEqual(failed.status, "failed")
         self.assertEqual(
             failed.error_message,
-            "Process exited with code 251: Error submitting packet to muxer: Input/output error",
+            f"Process exited with code 251 (after {MAX_IO_RETRIES + 1} attempts): "
+            "Error submitting packet to muxer: Input/output error",
         )
+
+        # Transient EIO on attempt 1 succeeds on attempt 2
+        t_rec = qm.add_task(_make_media(src), OutputMode.LOCAL, False)
+        rec_calls = 0
+
+        def fake_flaky(*_args, on_attempt_start=None, on_line=None, **_kwargs):
+            nonlocal rec_calls
+            rec_calls += 1
+            if on_attempt_start:
+                on_attempt_start(None, ["ffmpeg"], "copy")
+            if rec_calls == 1:
+                if on_line:
+                    on_line("Error reading input: Input/output error\n")
+                return False, 251, ["ffmpeg"], False
+            return True, 0, ["ffmpeg"], False
+
+        with (
+            mock.patch.object(worker._stop_event, "wait", return_value=False),
+            mock.patch("trackremux.core.worker.resolve_output_path", return_value=out_file),
+            mock.patch(
+                "trackremux.core.worker.resolve_staging_path", return_value=out_file + ".tmp"
+            ),
+            mock.patch(
+                "trackremux.core.worker.MediaConverter.run_with_fallback",
+                side_effect=fake_flaky,
+            ),
+            mock.patch("trackremux.core.worker.atomic_finalize"),
+            mock.patch("trackremux.core.worker.save_command"),
+        ):
+            worker._process_task(t_rec)
+
+        self.assertEqual(rec_calls, 2)
+        self.assertEqual(next(t for t in qm.get_tasks() if t.id == t_rec.id).status, "completed")
+
+        # Permanent error does not retry
+        t_perm = qm.add_task(_make_media(src), OutputMode.LOCAL, False)
+        perm_calls = 0
+
+        def fake_perm(*_args, on_attempt_start=None, on_line=None, **_kwargs):
+            nonlocal perm_calls
+            perm_calls += 1
+            if on_attempt_start:
+                on_attempt_start(None, ["ffmpeg"], "copy")
+            if on_line:
+                on_line("No space left on device\n")
+            return False, 251, ["ffmpeg"], False
+
+        with (
+            mock.patch.object(worker._stop_event, "wait", return_value=False) as mock_wait,
+            mock.patch("trackremux.core.worker.resolve_output_path", return_value=out_file),
+            mock.patch(
+                "trackremux.core.worker.resolve_staging_path", return_value=out_file + ".tmp"
+            ),
+            mock.patch(
+                "trackremux.core.worker.MediaConverter.run_with_fallback",
+                side_effect=fake_perm,
+            ),
+        ):
+            worker._process_task(t_perm)
+
+        self.assertEqual(perm_calls, 1)
+        mock_wait.assert_not_called()
+        perm_task = next(t for t in qm.get_tasks() if t.id == t_perm.id)
+        self.assertEqual(perm_task.status, "failed")
+        self.assertEqual(perm_task.error_message, "Process exited with code 251: No space left on device")
+
+        # Cancelling during backoff resets task to pending
+        t_cancel = qm.add_task(_make_media(src), OutputMode.LOCAL, False)
+        with (
+            mock.patch.object(worker._stop_event, "wait", return_value=True),
+            mock.patch("trackremux.core.worker.resolve_output_path", return_value=out_file),
+            mock.patch(
+                "trackremux.core.worker.resolve_staging_path", return_value=out_file + ".tmp"
+            ),
+            mock.patch(
+                "trackremux.core.worker.MediaConverter.run_with_fallback",
+                return_value=(False, 251, ["ffmpeg"], False),
+            ),
+        ):
+            worker._process_task(t_cancel)
+        self.assertEqual(next(t for t in qm.get_tasks() if t.id == t_cancel.id).status, "pending")
 
     def test_move_task_reorders_pending_and_anchors_non_pending(self):
         qm = QueueManager(queue_file_path=self.qpath)
