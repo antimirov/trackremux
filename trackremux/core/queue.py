@@ -451,6 +451,57 @@ class QueueManager:
                     self._save_unlocked()
                     return
 
+    def move_task(self, task_id: str, action: str, *, allow_prefix: bool = False) -> bool:
+        """Reorder a pending task ('up', 'down', 'top', or 'bottom') relative to other pending tasks.
+
+        Non-pending tasks remain anchored at their existing list indices.
+        """
+        if action not in ("up", "down", "top", "bottom"):
+            raise ValueError(f"Invalid move action '{action}': expected up, down, top, or bottom.")
+        with self.lock, self._interprocess_lock():
+            self._load_unlocked()
+            matches = [i for i, t in enumerate(self._tasks) if t.id == task_id]
+            if not matches and allow_prefix and task_id:
+                matches = [i for i, t in enumerate(self._tasks) if t.id.startswith(task_id)]
+            if len(matches) != 1:
+                return False
+            task_idx = matches[0]
+            if self._tasks[task_idx].status != "pending":
+                return False
+
+            pending_indices = [i for i, t in enumerate(self._tasks) if t.status == "pending"]
+            pos = pending_indices.index(task_idx)
+
+            if action == "up":
+                if pos == 0:
+                    return False
+                a, b = pending_indices[pos], pending_indices[pos - 1]
+                self._tasks[a], self._tasks[b] = self._tasks[b], self._tasks[a]
+            elif action == "down":
+                if pos == len(pending_indices) - 1:
+                    return False
+                a, b = pending_indices[pos], pending_indices[pos + 1]
+                self._tasks[a], self._tasks[b] = self._tasks[b], self._tasks[a]
+            elif action == "top":
+                if pos == 0:
+                    return False
+                pending_tasks = [self._tasks[i] for i in pending_indices]
+                moved = pending_tasks.pop(pos)
+                pending_tasks.insert(0, moved)
+                for idx_slot, moved_task in zip(pending_indices, pending_tasks, strict=True):
+                    self._tasks[idx_slot] = moved_task
+            elif action == "bottom":
+                if pos == len(pending_indices) - 1:
+                    return False
+                pending_tasks = [self._tasks[i] for i in pending_indices]
+                moved = pending_tasks.pop(pos)
+                pending_tasks.append(moved)
+                for idx_slot, moved_task in zip(pending_indices, pending_tasks, strict=True):
+                    self._tasks[idx_slot] = moved_task
+
+            self._save_unlocked()
+            return True
+
     def remove_task(self, task_id: str, *, allow_prefix: bool = False) -> bool:
         """Remove a non-running task by full ID (or unique prefix). Returns True if removed."""
         with self.lock, self._interprocess_lock():

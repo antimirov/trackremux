@@ -944,3 +944,103 @@ def media_to_dict(
         data["tracks"] = serialized_tracks
 
     return data
+
+
+def format_compact_bytes(size_bytes: int) -> str:
+    """Format byte count compactly (e.g. 11.9G, 640M) for queue summaries."""
+    if size_bytes >= 1024**3:
+        return f"{size_bytes / (1024**3):.1f}G"
+    if size_bytes >= 1024**2:
+        return f"{size_bytes / (1024**2):.0f}M"
+    if size_bytes >= 1024:
+        return f"{size_bytes / 1024:.0f}K"
+    return f"{size_bytes}B"
+
+
+def format_track_delta(before: int, after: int) -> str:
+    """Format track count change concisely (e.g. '5→2' or '1')."""
+    return f"{before}→{after}" if before != after else f"{after}"
+
+
+def summarize_remux_plan(
+    media: MediaFile,
+    *,
+    convert_audio: bool,
+    output_mode: str,
+) -> dict[str, Any]:
+    """Summarize before/after track counts, audio action, languages, and size estimate."""
+    before_v = sum(1 for t in media.tracks if t.codec_type == "video" and t.source_path is None)
+    before_a = sum(1 for t in media.tracks if t.codec_type == "audio" and t.source_path is None)
+    before_s = sum(1 for t in media.tracks if t.codec_type == "subtitle" and t.source_path is None)
+
+    after_v = sum(1 for t in media.tracks if t.codec_type == "video" and t.enabled)
+    after_a = sum(1 for t in media.tracks if t.codec_type == "audio" and t.enabled)
+    after_s = sum(1 for t in media.tracks if t.codec_type == "subtitle" and t.enabled)
+    added_external = sum(1 for t in media.tracks if t.enabled and t.source_path is not None)
+
+    audio_langs = [
+        t.display_language
+        for t in media.tracks
+        if t.codec_type == "audio" and t.enabled and t.display_language
+    ]
+
+    target_codecs: set[str] = set()
+    if convert_audio:
+        for t in media.tracks:
+            if (
+                t.enabled
+                and t.codec_type == "audio"
+                and t.codec_name.lower() in MediaConverter.HD_CODECS
+            ):
+                chain = MediaConverter.get_audio_fallback_chain(t)
+                if chain:
+                    target_codecs.add(chain[0]["codec"].upper())
+
+    if not target_codecs:
+        audio_action = "COPY"
+    elif len(target_codecs) == 1:
+        audio_action = next(iter(target_codecs))
+    else:
+        audio_action = "HD→"
+
+    mode_map = {"local": "LOC", "remote": "REM", "overwrite": "OVR"}
+    mode_tag = mode_map.get(output_mode, output_mode[:3].upper())
+
+    orig_size_bytes = media.size_bytes
+    est_size_bytes = MediaConverter.estimate_output_size(media, convert_audio=convert_audio)
+
+    return {
+        "mode_tag": mode_tag,
+        "audio_action": audio_action,
+        "will_transcode": bool(target_codecs),
+        "before_tracks": {"video": before_v, "audio": before_a, "subtitle": before_s},
+        "after_tracks": {"video": after_v, "audio": after_a, "subtitle": after_s},
+        "added_external": added_external,
+        "audio_langs": audio_langs,
+        "orig_size_bytes": orig_size_bytes,
+        "est_size_bytes": est_size_bytes,
+    }
+
+
+def format_remux_summary_parts(
+    summary: dict[str, Any], *, include_size: bool = True
+) -> dict[str, str]:
+    """Return formatted columns for aligned TUI/CLI queue rows."""
+    bt = summary["before_tracks"]
+    at = summary["after_tracks"]
+    langs = ",".join(summary["audio_langs"])
+    if len(langs) > 12:
+        langs = langs[:10] + ".."
+    size_str = ""
+    if include_size and summary["orig_size_bytes"] > 0 and summary["est_size_bytes"] > 0:
+        orig_s = format_compact_bytes(summary["orig_size_bytes"])
+        est_s = format_compact_bytes(summary["est_size_bytes"])
+        size_str = f"{orig_s}→{est_s}" if orig_s != est_s else orig_s
+    return {
+        "tag": f"[{summary['mode_tag']}|{summary['audio_action']:<4}]",
+        "v": f"v:{format_track_delta(bt['video'], at['video'])}",
+        "a": f"a:{format_track_delta(bt['audio'], at['audio'])}",
+        "langs": f"({langs})",
+        "s": f"s:{format_track_delta(bt['subtitle'], at['subtitle'])}",
+        "size": size_str,
+    }

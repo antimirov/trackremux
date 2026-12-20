@@ -312,6 +312,78 @@ class TUIFixesTests(unittest.TestCase):
         finally:
             cache.close()
 
+    def test_queue_view_before_after_summary_progress_bar_and_reorder(self):
+        from trackremux.core.queue import QueueManager
+        from trackremux.tui.queue_view import QueueView
+
+        qpath = os.path.join(self.tmpdir, "queue.json")
+        qm = QueueManager(queue_file_path=qpath)
+        m1 = MediaFile(
+            path=os.path.join(self.tmpdir, "IronMan.mkv"),
+            filename="IronMan.mkv",
+            size_bytes=10 * 1024**3,
+            duration=3600.0,
+            tracks=[
+                Track(index=0, codec_name="hevc", codec_type="video", enabled=True),
+                Track(index=1, codec_name="dts", codec_type="audio", language="eng", bit_rate=1_536_000, enabled=True),
+                Track(index=2, codec_name="ac3", codec_type="audio", language="rus", bit_rate=448_000, enabled=False),
+                Track(index=3, codec_name="subrip", codec_type="subtitle", language="eng", enabled=True),
+                Track(index=4, codec_name="subrip", codec_type="subtitle", language="rus", enabled=False),
+            ],
+        )
+        m2 = MediaFile(
+            path=os.path.join(self.tmpdir, "Dune.mkv"),
+            filename="Dune.mkv",
+            size_bytes=8 * 1024**3,
+            duration=3600.0,
+            tracks=[
+                Track(index=0, codec_name="hevc", codec_type="video", enabled=True),
+                Track(index=1, codec_name="ac3", codec_type="audio", language="eng", enabled=True),
+            ],
+        )
+        t1 = qm.add_task(m1, OutputMode.OVERWRITE, True)
+        t2 = qm.add_task(m2, OutputMode.LOCAL, True)  # no HD audio -> COPY, not AC3
+        qm.update_task_status(t1.id, "failed", "disk offline")
+
+        t3 = qm.add_task(m2, OutputMode.REMOTE, False)
+        drawn: list[tuple[int, int, str]] = []
+
+        class RecordingScr(_TinyStdscr):
+            def addstr(self, _y, _x, text, _attr=0):
+                drawn.append((_y, _x, text))
+
+        class DummyApp:
+            stdscr = RecordingScr(24, 130)
+            queue_manager = qm
+            queue_worker = mock.Mock(is_running=lambda: True, current_task=t2, percent=25)
+
+        with mock.patch("curses.color_pair", return_value=0):
+            qv = QueueView(DummyApp(), back_view=None)
+            qv.draw()
+
+        # Worker label must not be overwritten by progress bar
+        worker_rows = [(x, txt) for y, x, txt in drawn if y == 2]
+        self.assertIn("PROCESSING", worker_rows[0][1])
+        self.assertGreater(worker_rows[1][0], worker_rows[0][0] + len(worker_rows[0][1]))
+
+        joined = "\n".join(txt for _, _, txt in drawn)
+        self.assertIn("[FAILED   ]", joined)
+        self.assertIn("[OVR|AC3 ]", joined)
+        self.assertIn("[LOC|COPY]", joined)
+        self.assertIn("a:2→1", joined)
+        self.assertIn("s:2→1", joined)
+        self.assertIn("Error: disk offline", joined)
+
+        # Shift+Down on failed task shows hint; Shift+Up on pending t3 swaps it above t2
+        qv.selected_idx = 0
+        qv.handle_input(curses.KEY_SF)
+        self.assertIn("pending", qv.status_message.lower())
+
+        qv.selected_idx = 2  # t3
+        qv.handle_input(curses.KEY_SR)
+        self.assertEqual([t.id for t in qm.get_tasks()], [t1.id, t3.id, t2.id])
+        self.assertEqual(qv.selected_idx, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
