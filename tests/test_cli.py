@@ -421,6 +421,68 @@ class CLISubcommandsTests(unittest.TestCase):
             mock_run.assert_called_once()
             self.assertTrue(mock_run.call_args.kwargs["debug"])
 
+    def test_skill_bundle_matches_canonical_copy(self):
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        canonical = os.path.join(repo_root, "skills", "trackremux", "SKILL.md")
+        bundled = os.path.join(repo_root, "trackremux", "skill", "SKILL.md")
+        with open(canonical, "rb") as fh_c, open(bundled, "rb") as fh_b:
+            self.assertEqual(fh_c.read(), fh_b.read())
+
+    def test_skill_subcommand_print_json_and_install(self):
+        rc, out, _ = self._run(["skill"])
+        self.assertEqual(rc, 0)
+        self.assertIn("name: trackremux", out)
+
+        rc, json_out, _ = self._run(["skill", "--json"])
+        self.assertEqual(rc, 0)
+        payload = json.loads(json_out)
+        self.assertEqual(payload["name"], "trackremux")
+        self.assertEqual(payload["content"], out)
+
+        fake_home = os.path.join(self.tmpdir, "home")
+        with mock.patch.dict(os.environ, {"HOME": fake_home}):
+            rc, inst_out, _ = self._run(["skill", "--install", "hermes", "--json"])
+        self.assertEqual(rc, 0)
+        inst = json.loads(inst_out)
+        expected_hermes = os.path.join(fake_home, ".hermes", "skills", "trackremux", "SKILL.md")
+        self.assertEqual(inst["installed"], expected_hermes)
+        self.assertEqual(inst["target"], "hermes")
+        with open(expected_hermes, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), out)
+
+        parent_dir = os.path.join(self.tmpdir, "custom_skills")
+        rc, dir_out, _ = self._run(["skill", "--dir", parent_dir])
+        self.assertEqual(rc, 0)
+        expected_custom = os.path.join(parent_dir, "trackremux", "SKILL.md")
+        self.assertIn(expected_custom, dir_out)
+        self.assertTrue(os.path.isfile(expected_custom))
+
+        named_dir = os.path.join(self.tmpdir, "other", "trackremux")
+        rc, named_out, _ = self._run(["skill", "--dir", named_dir, "--json"])
+        self.assertEqual(rc, 0)
+        expected_named = os.path.join(named_dir, "SKILL.md")
+        self.assertEqual(json.loads(named_out)["installed"], expected_named)
+        self.assertTrue(os.path.isfile(expected_named))
+
+        rc, _, err = self._run(["skill", "--dir", "   "])
+        self.assertEqual(rc, 1)
+        self.assertIn("must not be empty", err)
+
+        cwd_target = os.path.join(self.tmpdir, "proj")
+        os.makedirs(cwd_target)
+        orig_cwd = os.getcwd()
+        try:
+            os.chdir(cwd_target)
+            rc, agents_out, _ = self._run(["skill", "--install", "agents", "--json"])
+        finally:
+            os.chdir(orig_cwd)
+        self.assertEqual(rc, 0)
+        expected_agents = os.path.realpath(
+            os.path.join(cwd_target, ".agents", "skills", "trackremux", "SKILL.md")
+        )
+        self.assertEqual(os.path.realpath(json.loads(agents_out)["installed"]), expected_agents)
+        self.assertTrue(os.path.isfile(expected_agents))
+
 
 if __name__ == "__main__":
     unittest.main()

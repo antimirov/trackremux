@@ -16,6 +16,7 @@ import shlex
 import shutil
 import sys
 import time
+from importlib import resources
 from typing import Any, Optional, Sequence
 
 from .core.batch import BatchDetector
@@ -63,7 +64,16 @@ CLI_SUBCOMMANDS = (
     "profile",
     "queue",
     "cleanup",
+    "skill",
 )
+
+SKILL_NAME = "trackremux"
+SKILL_INSTALL_TARGETS: dict[str, tuple[str, ...]] = {
+    "hermes": ("~", ".hermes", "skills", SKILL_NAME, "SKILL.md"),
+    "agents": (".agents", "skills", SKILL_NAME, "SKILL.md"),
+    "gemini": ("~", ".gemini", "config", "skills", SKILL_NAME, "SKILL.md"),
+    "claude": ("~", ".claude", "skills", SKILL_NAME, "SKILL.md"),
+}
 
 CLI_EPILOG = """CLI subcommands (non-interactive, script/AI-agent friendly; all support --json):
   scan [PATH]              Scan, filter (dts/hd), sort (name/size/tracks/audio_size/duration)
@@ -74,6 +84,7 @@ CLI_EPILOG = """CLI subcommands (non-interactive, script/AI-agent friendly; all 
   profile show|set|check   View, edit, or preview config.toml language/rule profiles
   queue list|run|...       Inspect, execute, retry, remove, or clear queued background jobs
   cleanup [PATH]           Remove leftover .trackremux_trash and .trackremux_staging directories
+  skill [--install ...]    Print or install the bundled AI agent SKILL.md
 
 Run 'trackremux <subcommand> --help' for full options."""
 
@@ -1146,6 +1157,63 @@ def _cmd_cleanup(args: argparse.Namespace) -> int:
     return run_cleanup(cleanup_path, as_json=_wants_json(args))
 
 
+def load_skill_markdown() -> str:
+    """Load the bundled AI agent SKILL.md from package resources."""
+    return (
+        resources.files("trackremux")
+        .joinpath("skill")
+        .joinpath("SKILL.md")
+        .read_text(encoding="utf-8")
+    )
+
+
+def _resolve_skill_install_path(target: Optional[str], custom_dir: Optional[str]) -> str:
+    if custom_dir is not None:
+        stripped = custom_dir.strip()
+        if not stripped:
+            raise ValueError("--dir must not be empty.")
+        normalized = os.path.normpath(os.path.abspath(os.path.expanduser(stripped)))
+        if os.path.basename(normalized) == SKILL_NAME:
+            return os.path.join(normalized, "SKILL.md")
+        return os.path.join(normalized, SKILL_NAME, "SKILL.md")
+
+    if target in SKILL_INSTALL_TARGETS:
+        return os.path.abspath(os.path.expanduser(os.path.join(*SKILL_INSTALL_TARGETS[target])))
+
+    raise ValueError(f"Unknown skill install target: {target}")
+
+
+def _cmd_skill(args: argparse.Namespace) -> int:
+    content = load_skill_markdown()
+    as_json = _wants_json(args)
+
+    if args.install is None and args.dir is None:
+        if as_json:
+            _emit_json({"name": SKILL_NAME, "content": content})
+        else:
+            sys.stdout.write(content)
+            if not content.endswith("\n"):
+                sys.stdout.write("\n")
+        return 0
+
+    dest_path = _resolve_skill_install_path(args.install, args.dir)
+    os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+    with open(dest_path, "w", encoding="utf-8") as fh:
+        fh.write(content)
+
+    if as_json:
+        _emit_json(
+            {
+                "name": SKILL_NAME,
+                "target": args.install or "custom",
+                "installed": dest_path,
+            }
+        )
+    else:
+        print(f"Installed {SKILL_NAME} skill to {dest_path}")
+    return 0
+
+
 def build_cli_parser(prog: str = "trackremux") -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog=prog,
@@ -1371,6 +1439,26 @@ def build_cli_parser(prog: str = "trackremux") -> argparse.ArgumentParser:
     p_cln.add_argument("path", nargs="?", default=".", help="Root directory to clean")
     _add_format_args(p_cln)
     p_cln.set_defaults(handler=_cmd_cleanup)
+
+    # skill
+    p_skill = subparsers.add_parser(
+        "skill",
+        help="Print or install the bundled AI agent SKILL.md",
+    )
+    skill_grp = p_skill.add_mutually_exclusive_group()
+    skill_grp.add_argument(
+        "--install",
+        choices=tuple(SKILL_INSTALL_TARGETS.keys()),
+        default=None,
+        help="Install SKILL.md into an agent skills directory",
+    )
+    skill_grp.add_argument(
+        "--dir",
+        default=None,
+        help="Install SKILL.md to DIR/trackremux/SKILL.md (or DIR/SKILL.md if basename is trackremux)",
+    )
+    _add_format_args(p_skill)
+    p_skill.set_defaults(handler=_cmd_skill)
 
     return parser
 
