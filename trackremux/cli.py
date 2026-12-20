@@ -369,18 +369,25 @@ def _build_remux_config(args: argparse.Namespace) -> Optional[AppConfig]:
         if cfg.load_error:
             raise ValueError(f"Failed to load config: {cfg.load_error}")
     elif args.apply_profile:
-        cfg = AppConfig.load(CONFIG_PATH)
+        cfg = AppConfig.load(CONFIG_PATH, require_exists=True)
         if cfg.load_error:
             raise ValueError(f"Failed to load config: {cfg.load_error}")
     else:
         cfg = AppConfig()
 
+    # Explicit CLI language flags win over the profile: --keep-langs
+    # removes those languages from the profile discard list, and
+    # --discard-langs removes them from the profile keep list (instead
+    # of being silently overridden by it). If both flags name the same
+    # language, discard wins.
     if args.keep_langs is not None:
         cfg.keep_langs = [normalize_language_code(x) for x in (_parse_csv(args.keep_langs) or [])]
+        cfg.discard_langs = [x for x in cfg.discard_langs if x not in cfg.keep_langs]
     if args.discard_langs is not None:
         cfg.discard_langs = [
             normalize_language_code(x) for x in (_parse_csv(args.discard_langs) or [])
         ]
+        cfg.keep_langs = [x for x in cfg.keep_langs if x not in cfg.discard_langs]
     if args.discard_commentaries:
         cfg.discard_commentaries = True
     if args.discard_descriptions:
@@ -1259,6 +1266,14 @@ def _cmd_skill(args: argparse.Namespace) -> int:
         return 0
 
     dest_path = _resolve_skill_install_path(args.install, args.dir)
+    if os.path.exists(dest_path) and not getattr(args, "force", False):
+        with open(dest_path, "r", encoding="utf-8", errors="replace") as fh:
+            existing = fh.read()
+        if existing != content:
+            raise ValueError(
+                f"Refusing to overwrite existing {dest_path} "
+                "(it differs from the bundled SKILL.md; pass --force to replace it)."
+            )
     os.makedirs(os.path.dirname(dest_path), exist_ok=True)
     with open(dest_path, "w", encoding="utf-8") as fh:
         fh.write(content)
@@ -1527,6 +1542,11 @@ def build_cli_parser(prog: str = "trackremux") -> argparse.ArgumentParser:
         "--dir",
         default=None,
         help="Install SKILL.md to DIR/trackremux/SKILL.md (or DIR/SKILL.md if basename is trackremux)",
+    )
+    p_skill.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite an existing SKILL.md that differs from the bundled one",
     )
     _add_format_args(p_skill)
     p_skill.set_defaults(handler=_cmd_skill)

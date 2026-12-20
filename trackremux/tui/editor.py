@@ -7,7 +7,7 @@ from typing import Optional
 from ..core.batch import BatchDetector
 from ..core.converter import MediaConverter
 from ..core.donor import DonorAligner
-from ..core.languages import LANGUAGE_MAP
+from ..core.languages import LANGUAGE_MAP, validate_language_values
 from ..core.models import OutputMode
 from ..core.preview import MediaPreview
 from ..core.probe import MediaProbe
@@ -1481,16 +1481,41 @@ class TrackEditor:
             self._profile_discard = val
 
     def _profile_save(self):
-        """Save the current profile state to config."""
-        self.app.config.keep_langs = [s.strip() for s in self._profile_keep.split(",") if s.strip()]
-        self.app.config.discard_langs = [
-            s.strip() for s in self._profile_discard.split(",") if s.strip()
-        ]
+        """Save the current profile state to config.
+
+        Never overwrites a config that failed to load, validates the
+        language lists before mutating anything, and reports save
+        failures in the overlay instead of crashing the TUI.
+        """
+        if getattr(self.app.config, "load_error", None):
+            self._profile_save_msg = (
+                "✗ config.toml has errors — fix it before saving "
+                f"({self.app.config.load_error})"
+            )
+            return
+        try:
+            keep = validate_language_values(
+                [s.strip() for s in self._profile_keep.split(",") if s.strip()],
+                "keep_langs",
+            )
+            discard = validate_language_values(
+                [s.strip() for s in self._profile_discard.split(",") if s.strip()],
+                "discard_langs",
+            )
+        except ValueError as exc:
+            self._profile_save_msg = f"✗ {exc}"
+            return
+        self.app.config.keep_langs = keep
+        self.app.config.discard_langs = discard
         self.app.config.prefer_ac3_over_hd = self._profile_prefer_ac3
         self.app.config.discard_commentaries = self._profile_discard_commentaries
         self.app.config.discard_descriptions = self._profile_discard_descriptions
         self.app.config.discard_sdh = self._profile_discard_sdh
-        self.app.config.save()
+        try:
+            self.app.config.save()
+        except (OSError, ValueError) as exc:
+            self._profile_save_msg = f"✗ Could not save config: {exc}"
+            return
         from ..core.config import CONFIG_PATH
 
         display_path = CONFIG_PATH.replace(os.path.expanduser("~"), "~")
