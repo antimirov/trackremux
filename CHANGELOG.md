@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.15.3] - 2026-12-20
+
+### Fixed
+- **Non-Blocking TUI on Slow/SMB Mounts** (`#42`): Replaced `os.path.isdir()` in `FileExplorer` Enter/double-click handlers with `self.dirs` lookups; deferred `MediaProbe.ensure_verified()`, existing/residual output `os.path.exists()` checks, and `os.access(source_dir, os.W_OK)` into `TrackEditor._background_init()`; scheduled `TrackEditor._refresh_output_status()` asynchronously with a generation guard when `output_mode` changes instead of blocking `draw()`; pruned unrelated top-level subdirectories in `TrackEditor._scan_external_tracks()` while preserving track/language folders and movie-name matches.
+- **Queue Failure Diagnostics** (`#42`): Captured the last meaningful non-progress, non-banner `ffmpeg` output line (skipping bare `Conversion failed!`) in `QueueWorker` and appended it to `error_message` in `queue.json`.
+
 ## [0.15.2] - 2026-12-20
 
 ### Added
