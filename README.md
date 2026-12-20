@@ -4,7 +4,7 @@
 
 *Vibe coded on a Friday evening out of necessity. "I'll just add one more thing" — every Saturday since.*
 
-![Media Browser](docs/screenshots/media_browser.png)
+![TrackRemux Demo](demo.gif)
 
 > [!TIP]
 > Check out the [CHANGELOG](CHANGELOG.md) to see what's new in the latest version!
@@ -12,8 +12,6 @@
 ## 🚀 Purpose
 
 Modern media often comes with a bloat of unnecessary tracks - commentary audio, multiple languages you don't speak, or dozens of subtitle formats. **TrackRemux** simplifies the process of removing this clutter.
-
-![Track selection](docs/screenshots/02_selection.png)
 
 This not only saves significant disk space but also prevents the confusion and inconvenience of managing tracks in media players (like those on Smart TVs or mobile devices) where selecting the right audio or subtitle stream can be cumbersome or even impossible.
 
@@ -37,7 +35,7 @@ Instead of wrestling with complex `ffmpeg` command-line arguments for every sing
 -   **Deep Track Inspection**:
     -   **Track Reordering**: Move tracks up/down with `Shift+Arrow` keys to set their index in the final file.
     -   **External Tracks**: Automatically detects and integrates external audio/subtitle files (even in `Audio/` or `Subs/` subfolders).
-    -   **Language Management**: Guesses 30+ language formats or supports manual setting via the `[L]` key.
+    -   **Language Management**: Recognizes 90+ language tags and formats or supports manual setting via the `[L]` key.
     -   **Smart Language Inference**: Automatically recovers missing track languages from stream titles (e.g. "Russian") during scans—perfect for legacy AVI collections where language tags are often missing.
     -   **Metadata Persistence Bridge**: When you manually set a language for an AVI track, it's also saved into the stream title, ensuring the setting "sticks" and survives re-probes.
     -   **Donor Audio Track Import**: Press `[D]` to import fully synced, dubbed audio tracks directly from alternative movie releases sitting elsewhere in your library (Hybrid Remuxing). Built-in bulk `ebur128` deep analysis computes sub-millisecond sync offsets instantly without guesswork.
@@ -62,33 +60,29 @@ Instead of wrestling with complex `ffmpeg` command-line arguments for every sing
 
 ## 📸 Visual Walkthrough
 
-### 1. Launch & Directory Scan
-Scan any folder to instantly see track counts and sizes.
-![Launch](docs/screenshots/01_launch.png)
+The animation at the top shows the full flow: scan a folder, open a file,
+toggle tracks off (watch the size estimate drop), save, and let the
+background queue remux it. Two detail views:
 
-### 2. Intelligent Track Selection
-Pick exactly what you need. Audio previews help distinguish between different dubs or commentaries.
-![Selecting Tracks](docs/screenshots/02_selection.png)
+### Track Editor
+Pick exactly what you need. External subtitle/audio files are detected
+automatically (`[EXT: …]`), language tags can be corrected with `[L]`, and
+audio previews help distinguish between different dubs or commentaries.
+![Track Editor](docs/screenshots/editor.png)
 
-### 3. External Tracks & Language Editing
-TrackRemux finds external subtitle/audio files automatically. You can also manually correct missing language tags.
-![External Tracks](docs/screenshots/03_external_tracks.png)
+### Background Task Queue
+Press `[S]ave` to instantly queue files. The background worker remuxes them
+sequentially while you continue browsing and queuing more content. Press
+`[V]` to monitor the queue: each task shows its before/after plan
+(`a:3→1 (eng) 7M→4M`). The queue is fully **multi-instance safe** and
+supports auto-recovery—if your SSH session drops or your Mac restarts,
+simply open TrackRemux again and it will instantly adopt and resume any
+abandoned tasks.
+![Background Queue](docs/screenshots/queue.png)
 
-### 4. Fast, Lossless Conversion
-Watch the progress in real-time as ffmpeg remuxes your file at disk-IO speeds.
-![Converting](docs/screenshots/04_conversion.png)
-
-### 5. Background Task Queue
-Press `[S]ave` to instantly queue files. The background worker remuxes them sequentially while you continue browsing and queuing more content. Press `[V]` to monitor the queue and view detailed stats for each task. The queue is fully **multi-instance safe** and supports auto-recovery—if your SSH session drops or your Mac restarts, simply open TrackRemux again and it will instantly adopt and resume any abandoned tasks.
-![Background Queue](docs/screenshots/05_queue.png)
-
-### 6. Successful Completion
-Final sizes and success messages are displayed directly in the TUI upon completion.
-![Result](docs/screenshots/06_completion.png)
-
-### 7. Efficient Storage
-Remuxing is lossless and fast. You can see the significant size savings in your directory listing without any quality loss.
-![Result Difference](docs/screenshots/07_storage.png)
+> The demo and screenshots are generated from a synthetic library by
+> [`docs/make_demo.py`](docs/make_demo.py), so they can be re-recorded
+> after UI changes.
 
 ## 🛠️ Prerequisites
 
@@ -182,7 +176,7 @@ trackremux profile set --keep-langs eng,rus --prefer-ac3-over-hd true
 trackremux queue list --json
 trackremux queue move <task_id> up --json
 trackremux queue run
-trackremux cleanup /path/to/library --json
+trackremux cleanup /path/to/library --dry-run --json   # preview; add --yes to delete
 ```
 
 #### AI Agent Skill (`SKILL.md`)
@@ -214,6 +208,8 @@ trackremux skill --dir /path/to/skills
 | **Enter** | Open selected file in Editor |
 | **B** | Open Batch Selector (when batches detected) |
 | **D** | Toggle Filter: All / HD Audio only |
+| **/** | Search / filter by name (Unicode-aware) |
+| **?** | Show Help |
 | **M** | Toggle Mouse Support |
 | **V** | Open Background Task Queue |
 | **R** | Force re-scan current directory |
@@ -231,6 +227,8 @@ trackremux skill --dir /path/to/skills
 | **Shift+↑ / ↓** | Move selected track UP / DOWN |
 | **L** | Set Language (manual edit) |
 | **C** | Toggle HD Audio conditioning (THD/DTS → EAC3/AC3) |
+| **D** | Import donor audio track from another release |
+| **?** | Show Help |
 | **P** | Open Profile editor (keep/discard languages, AC3 preference) |
 | **A** | Apply saved profile to current file |
 | **M** | Toggle Mouse Support |
@@ -268,7 +266,7 @@ See [ROADMAP.md](ROADMAP.md) for the full feature roadmap. Highlights:
 Releases are automated via GitHub Actions using `uv`:
 
 - **CI** ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)): Runs on pushes to all branches (`**`), all pull requests, and manual `workflow_dispatch`, verifying compilation (`compileall`), linting (`ruff` + `flake8`), type checking (`ty` + `mypy`), unit tests, CLI startup (`--version`, `--cli`), `uv build`, and isolated wheel installation.
-- **Release** ([`.github/workflows/release.yml`](.github/workflows/release.yml)): Triggers on `v*` tag pushes (or manual `workflow_dispatch`), verifies that the tag matches `pyproject.toml`, builds the wheel and sdist with `uv build`, publishes to PyPI with `uv publish` (using `UV_PUBLISH_USERNAME` and `UV_PUBLISH_PASSWORD` repository secrets), and creates/updates the GitHub Release with `CHANGELOG.md` notes and `dist/*` artifacts.
+- **Release** ([`.github/workflows/release.yml`](.github/workflows/release.yml)): Triggers on `v*` tag pushes (or manual `workflow_dispatch`), verifies that the tag matches `pyproject.toml`, builds the wheel and sdist with `uv build`, publishes to PyPI with `uv publish` via OIDC trusted publishing (no long-lived PyPI password secret; the build job that runs dependency/test code is separate from the publish job, which only downloads the built artifact), and creates the GitHub Release with `CHANGELOG.md` notes and `dist/*` artifacts. All actions are pinned by commit SHA.
 
 To cut a new release:
 1. Bump `version` in `pyproject.toml`, run `uv lock`, and add the release section to `CHANGELOG.md`.
