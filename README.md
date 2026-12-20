@@ -171,6 +171,7 @@ trackremux donor "My Movie.mkv" /path/to/library --analyze --json
 trackremux profile show --json
 trackremux profile set --keep-langs eng,rus --prefer-ac3-over-hd true
 trackremux queue list --json
+trackremux queue move <task_id> up --json
 trackremux queue run
 trackremux cleanup /path/to/library --json
 ```
@@ -226,6 +227,18 @@ trackremux skill --dir /path/to/skills
 | **M** | Toggle Mouse Support |
 | **S** | Save — Select output mode ([O]verwrite / [L]ocal / [R]emote) and enqueue |
 | **Esc / Q** | Back to Explorer |
+
+### Queue View
+| Key | Action |
+| :--- | :--- |
+| **↑ / ↓** | Navigate queued jobs |
+| **Shift+↑ / ↓** | Move selected pending job earlier / later in the queue |
+| **PgUp / PgDn** | Scroll pages |
+| **Space** | Pause / Resume background queue worker |
+| **D** | Delete selected non-running job |
+| **C** | Clear completed and failed jobs |
+| **?** | Show Help |
+| **Esc / Q** | Back to previous screen |
 
 ## 🗺️ Roadmap
 

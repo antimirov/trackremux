@@ -362,7 +362,22 @@ class CLISubcommandsTests(unittest.TestCase):
 
             rc, out, _ = self._run(["queue", "list", "--status", "pending", "--json"])
             self.assertEqual(rc, 0)
-            self.assertEqual(json.loads(out)["count"], 1)
+            q_payload = json.loads(out)
+            self.assertEqual(q_payload["count"], 1)
+            self.assertIn("before_tracks", q_payload["tasks"][0])
+            self.assertIn("after_tracks", q_payload["tasks"][0])
+            self.assertIn("audio_action", q_payload["tasks"][0])
+            self.assertIn("est_size_bytes", q_payload["tasks"][0])
+
+            t2 = qm.add_task(_make_media(os.path.join(self.tmpdir, "b.mkv")), OutputMode.LOCAL, False)
+            rc, out, _ = self._run(["queue", "move", t2.id[:8], "up", "--json"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(out)["direction"], "up")
+            self.assertEqual(qm.get_tasks()[0].id, t2.id)
+
+            rc, _, err = self._run(["queue", "move", "does-not-exist", "up"])
+            self.assertEqual(rc, 1)
+            self.assertIn("Cannot move task", err)
 
         trash = os.path.join(self.tmpdir, ".trackremux_trash")
         os.makedirs(trash)

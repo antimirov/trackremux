@@ -35,12 +35,14 @@ from .core.library import (
     find_converted_outputs,
     find_donor_candidates,
     format_duration,
+    format_remux_summary_parts,
     format_size_bytes,
     get_hd_audio_badge,
     import_donor_tracks,
     media_to_dict,
     normalize_language_code,
     scan_media_path,
+    summarize_remux_plan,
 )
 from .core.models import MediaFile, OutputMode, Track
 from .core.probe import MediaProbe
@@ -1058,34 +1060,84 @@ def _cmd_queue(args: argparse.Namespace) -> int:
 
     if action == "list":
         tasks = qm.get_tasks(status=args.status)
+        entries: list[tuple[Any, Optional[dict[str, Any]]]] = []
+        for t in tasks:
+            summary: Optional[dict[str, Any]] = None
+            try:
+                summary = summarize_remux_plan(
+                    t.get_media_file(),
+                    convert_audio=t.convert_audio,
+                    output_mode=t.output_mode,
+                )
+            except Exception:
+                summary = None
+            entries.append((t, summary))
+
         if _wants_json(args):
-            _emit_json(
-                {
-                    "count": len(tasks),
-                    "tasks": [
-                        {
-                            "id": t.id,
-                            "status": t.status,
-                            "path": t.media_file_dict.get("path"),
-                            "output_mode": t.output_mode,
-                            "convert_audio": t.convert_audio,
-                            "added_at": t.added_at,
-                            "error_message": t.error_message,
-                        }
-                        for t in tasks
-                    ],
+            payload_tasks: list[dict[str, Any]] = []
+            for t, summary in entries:
+                item: dict[str, Any] = {
+                    "id": t.id,
+                    "status": t.status,
+                    "path": t.media_file_dict.get("path"),
+                    "output_mode": t.output_mode,
+                    "convert_audio": t.convert_audio,
+                    "added_at": t.added_at,
+                    "error_message": t.error_message,
                 }
-            )
+                if summary is not None:
+                    item.update(
+                        {
+                            "audio_action": summary["audio_action"],
+                            "will_transcode": summary["will_transcode"],
+                            "before_tracks": summary["before_tracks"],
+                            "after_tracks": summary["after_tracks"],
+                            "added_external": summary["added_external"],
+                            "audio_langs": summary["audio_langs"],
+                            "orig_size_bytes": summary["orig_size_bytes"],
+                            "est_size_bytes": summary["est_size_bytes"],
+                        }
+                    )
+                payload_tasks.append(item)
+            _emit_json({"count": len(tasks), "tasks": payload_tasks})
             return 0
         if not tasks:
             print("Queue is empty.")
             return 0
-        for t in tasks:
+        for t, summary in entries:
             err = f"  err={t.error_message}" if t.error_message else ""
+            if summary is not None:
+                parts = format_remux_summary_parts(summary, include_size=True)
+                detail = " ".join(
+                    seg
+                    for seg in (
+                        parts["tag"],
+                        parts["v"],
+                        parts["a"],
+                        parts["langs"],
+                        parts["s"],
+                        parts["size"],
+                    )
+                    if seg
+                )
+            else:
+                detail = f"mode={t.output_mode:<9} conv={str(t.convert_audio):<5}"
+            print(f"  [{t.status:<9}] {t.id[:8]}  {detail}  {t.media_file_dict.get('path')}{err}")
+        return 0
+
+    if action == "move":
+        moved = qm.move_task(args.task_id, args.direction, allow_prefix=True)
+        if not moved:
             print(
-                f"  [{t.status:<9}] {t.id[:8]}  mode={t.output_mode:<9} "
-                f"conv={str(t.convert_audio):<5} {t.media_file_dict.get('path')}{err}"
+                f"Error: Cannot move task '{args.task_id}' "
+                "(not found, ambiguous, not pending, or already at boundary).",
+                file=sys.stderr,
             )
+            return 1
+        if _wants_json(args):
+            _emit_json({"moved": args.task_id, "direction": args.direction})
+        else:
+            print(f"Moved task {args.task_id} {args.direction}")
         return 0
 
     if action == "remove":
@@ -1419,6 +1471,15 @@ def build_cli_parser(prog: str = "trackremux") -> argparse.ArgumentParser:
     p_qrun = q_sub.add_parser("run", help="Run pending queued jobs synchronously")
     p_qrun.add_argument("--once", action="store_true", help="Process only one pending job")
     _add_format_args(p_qrun)
+
+    p_qmove = q_sub.add_parser("move", help="Reorder a pending task in the queue")
+    p_qmove.add_argument("task_id", help="Task ID (or unique prefix) to move")
+    p_qmove.add_argument(
+        "direction",
+        choices=("up", "down", "top", "bottom"),
+        help="Target position relative to other pending tasks",
+    )
+    _add_format_args(p_qmove)
 
     p_qrem = q_sub.add_parser("remove", help="Remove a task by ID")
     p_qrem.add_argument("task_id", help="Task ID to remove")

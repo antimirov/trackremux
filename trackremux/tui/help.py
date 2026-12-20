@@ -128,6 +128,7 @@ View pending, running, completed, and failed conversions across TrackRemux.
 
 [ KEYBOARD SHORTCUTS ]
 - UP / DOWN:    Navigate queued jobs.
+- Shift+↑ / ↓:  Move selected pending job earlier / later in the queue.
 - PgUp / PgDn:  Scroll by page.
 - SPACE:        Pause or resume the background queue worker.
 - D:            Delete selected non-running task from queue.

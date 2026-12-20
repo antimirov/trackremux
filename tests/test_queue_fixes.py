@@ -225,6 +225,46 @@ class QueueSafetyTests(unittest.TestCase):
             "Process exited with code 251: Error submitting packet to muxer: Input/output error",
         )
 
+    def test_move_task_reorders_pending_and_anchors_non_pending(self):
+        qm = QueueManager(queue_file_path=self.qpath)
+        t_comp = qm.add_task(_make_media(os.path.join(self.tmpdir, "c.mkv")), OutputMode.LOCAL, False)
+        t_p1 = qm.add_task(_make_media(os.path.join(self.tmpdir, "p1.mkv")), OutputMode.LOCAL, False)
+        t_run = qm.add_task(_make_media(os.path.join(self.tmpdir, "r.mkv")), OutputMode.LOCAL, False)
+        t_p2 = qm.add_task(_make_media(os.path.join(self.tmpdir, "p2.mkv")), OutputMode.LOCAL, False)
+        t_p3 = qm.add_task(_make_media(os.path.join(self.tmpdir, "p3.mkv")), OutputMode.LOCAL, False)
+        qm.update_task_status(t_comp.id, "completed")
+        qm.update_task_status(t_run.id, "running")
+
+        # Cannot move non-pending or missing tasks
+        self.assertFalse(qm.move_task(t_comp.id, "down"))
+        self.assertFalse(qm.move_task(t_run.id, "up"))
+        self.assertFalse(qm.move_task("nonexistent", "up"))
+        self.assertFalse(qm.move_task(t_p1.id, "up"))  # already first pending
+
+        # Move p2 up -> swaps across anchored running task directly with p1
+        self.assertTrue(qm.move_task(t_p2.id[:8], "up", allow_prefix=True))
+        self.assertEqual(
+            [t.id for t in qm.get_tasks()],
+            [t_comp.id, t_p2.id, t_run.id, t_p1.id, t_p3.id],
+        )
+
+        # Move p3 to top and p2 to bottom while keeping completed/running anchored
+        self.assertTrue(qm.move_task(t_p3.id, "top"))
+        self.assertEqual(
+            [t.id for t in qm.get_tasks()],
+            [t_comp.id, t_p3.id, t_run.id, t_p2.id, t_p1.id],
+        )
+        self.assertTrue(qm.move_task(t_p3.id, "bottom"))
+        self.assertEqual(
+            [t.id for t in qm.get_tasks()],
+            [t_comp.id, t_p2.id, t_run.id, t_p1.id, t_p3.id],
+        )
+        self.assertTrue(qm.move_task(t_p2.id, "down"))
+        self.assertEqual(
+            [t.id for t in qm.get_tasks()],
+            [t_comp.id, t_p1.id, t_run.id, t_p2.id, t_p3.id],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

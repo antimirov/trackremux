@@ -146,7 +146,8 @@ known aliases (`en`, `english`, `ru`, `russian`, `nl`, `dutch`, ...).
 
 ### Queue management & cleanup
 ```bash
-trackremux queue list --json                  # optional: --status pending|running|completed|failed
+trackremux queue list --json                  # optional: --status pending|running|completed|failed (includes before/after track & size delta)
+trackremux queue move <TASK_ID> up --json     # reorder pending task: up|down|top|bottom (supports unique ID prefix)
 trackremux queue run --once --json            # process one pending task synchronously
 trackremux queue retry --json                 # re-queue failed tasks as pending
 trackremux queue remove <TASK_ID> --json
