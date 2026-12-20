@@ -17,7 +17,7 @@ from .cache import ProbeCache, get_probe_cache
 from .config import AppConfig
 from .converter import MediaConverter
 from .donor import DonorAligner, DonorCache
-from .languages import LANGUAGE_MAP
+from .languages import LANGUAGE_MAP, is_valid_language_value, normalize_language_tag
 from .models import MediaFile, Track
 from .probe import MediaProbe
 
@@ -32,8 +32,6 @@ HD_AUDIO_FILTER_CODECS = frozenset(MediaConverter.HD_CODECS)
 
 SORT_MODES = ("name", "size", "tracks", "all_tracks", "audio_size", "duration")
 FILTER_MODES = ("all", "dts", "hd")
-
-_ISO_LANG_RE = re.compile(r"^[a-z]{3}$")
 
 
 def format_duration(seconds: float) -> str:
@@ -59,18 +57,20 @@ def format_size_bytes(size_bytes: float, precision: int = 1) -> str:
 
 
 def normalize_language_code(raw: str) -> str:
-    """Normalize a language name/alias/code to a 3-letter ISO 639-2/B code."""
-    cleaned = raw.strip().lower()
-    if not cleaned:
+    """Normalize a language name/alias/tag to a canonical 3-letter code.
+
+    Accepts BCP-47 tags (``en-US`` -> ``eng``, ``pt-BR`` -> ``por``),
+    ISO 639-1/2T/2B and macrolanguage codes (``nob`` -> ``nor``,
+    ``sqi`` -> ``alb``), and known names. Unknown code-shaped values
+    pass through (``xyz``); anything else is a loud error.
+    """
+    if not raw.strip():
         raise ValueError("Language code cannot be empty.")
-    mapped = LANGUAGE_MAP.get(cleaned)
-    if mapped:
-        return mapped
-    if _ISO_LANG_RE.match(cleaned):
-        return cleaned
+    if is_valid_language_value(raw):
+        return normalize_language_tag(raw)
     raise ValueError(
-        f"Invalid language '{raw}'. Use a 3-letter code (e.g. eng, rus, nld) "
-        "or known language alias."
+        f"Invalid language '{raw}'. Use a language code (e.g. eng, en, "
+        "en-US, rus, nld) or known language name."
     )
 
 

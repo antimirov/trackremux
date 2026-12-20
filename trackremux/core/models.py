@@ -1,8 +1,9 @@
+import re
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import List, Optional
 
-from .languages import infer_language_from_title
+from .languages import infer_language_from_title, normalize_language_tag
 
 
 class OutputMode(Enum):
@@ -67,9 +68,20 @@ class Track:
         if self.is_sdh_disposition:
             return True
         title = self.tags.get("title", "").lower()
-        # Look for SDH markers in the title
-        keywords = ["(sdh)", " sdh", "hearing impaired"]
-        return any(k in title for k in keywords)
+        if any(
+            k in title
+            for k in (
+                "hearing impaired",
+                "hard of hearing",
+                "deaf and hard",
+                "subtitles for the deaf",
+                "closed caption",
+            )
+        ):
+            return True
+        # Bare markers as whole words: "SDH", "English SDH", "CC",
+        # "English (CC)" — but not substrings of other words.
+        return bool(re.search(r"\b(?:sdh|cc)\b", title))
 
     @property
     def is_dts_hd_ma(self) -> bool:
@@ -82,8 +94,10 @@ class Track:
 
     @property
     def display_language(self) -> str:
-        """Returns the language code, with smart inference from title if needed."""
-        lang = self.language or "und"
+        """Canonical language code (BCP-47/aliases normalized, e.g.
+        ``en-US`` -> ``eng``, ``nob`` -> ``nor``), with inference from
+        the title when the tag is missing/undetermined."""
+        lang = normalize_language_tag(self.language or "") or "und"
         if lang == "und" and self.tags.get("title"):
             return infer_language_from_title(self.tags["title"]) or "und"
         return lang

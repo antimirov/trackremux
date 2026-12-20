@@ -193,6 +193,8 @@ trackremux skill --install claude   # ~/.claude/skills/trackremux/SKILL.md
 trackremux skill --dir /path/to/skills
 ```
 
+Installing refuses to overwrite an existing `SKILL.md` that differs from the bundled one; pass `--force` to replace it.
+
 ---
 
 ## ⌨️ Keyboard Controls
