@@ -220,7 +220,7 @@ class QueueWorker:
                     os.makedirs(out_dir, exist_ok=True)
             elif task.batch_dir:
                 if output_mode == OutputMode.LOCAL and task.local_cwd:
-                    dir_name = os.path.basename(os.path.normpath(task.batch_dir))
+                    dir_name = os.path.basename(os.path.abspath(task.batch_dir)) or "root"
                     base_name = os.path.splitext(media_file.filename)[0]
                     out_dir = os.path.join(task.local_cwd, f"converted_{dir_name}")
                     os.makedirs(out_dir, exist_ok=True)
@@ -247,6 +247,11 @@ class QueueWorker:
             def _on_process_started(proc):
                 self.current_process = proc
                 self.qm.set_task_ffmpeg_pid(task.id, proc.pid)
+                if self._stop_event.is_set() and proc.poll() is None:
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
 
             def _on_output_line(ln: str):
                 stripped = ln.strip()
@@ -302,7 +307,29 @@ class QueueWorker:
                 if success:
                     self._finalizing.set()
                     try:
-                        atomic_finalize(staging_output, output_path, output_mode)
+                        for fin_try in range(1, max_attempts + 1):
+                            try:
+                                atomic_finalize(staging_output, output_path, output_mode)
+                                break
+                            except OSError as fin_err:
+                                if (
+                                    fin_err.errno in _TRANSIENT_ERRNOS
+                                    and fin_try < max_attempts
+                                    and not self._stop_event.is_set()
+                                ):
+                                    delay = IO_RETRY_BASE_DELAY_SECONDS * fin_try
+                                    if self._stop_event.wait(delay):
+                                        self.qm.update_task_status(task.id, "pending")
+                                        return
+                                    continue
+                                raise
+                    except Exception:
+                        try:
+                            if os.path.lexists(staging_output):
+                                os.remove(staging_output)
+                        except OSError:
+                            pass
+                        raise
                     finally:
                         self._finalizing.clear()
                     save_command(last_cmd, media_file.path, output_path)
@@ -389,7 +416,7 @@ class QueueWorker:
                         self.percent = min(99, size_pct)
                 elif key == "progress" and value == "end":
                     self.percent = 100
-        elif line.startswith("frame="):
+        if line.startswith("frame="):
             self.status_line = line
             if duration > 0 and "time=" in line:
                 try:

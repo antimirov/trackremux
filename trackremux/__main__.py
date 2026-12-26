@@ -32,9 +32,9 @@ def is_interactive_terminal() -> bool:
         return False
 
 
-def do_cleanup(root: str) -> None:
+def do_cleanup(root: str) -> int:
     """Find and remove all .trackremux_trash and empty .trackremux_staging directories."""
-    run_cleanup(root, as_json=False)
+    return run_cleanup(root, as_json=False)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> None:
@@ -103,10 +103,9 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     if args.cleanup:
         cleanup_path = os.path.abspath(args.path)
         if not os.path.isdir(cleanup_path):
-            print(f"Error: '{cleanup_path}' is not a directory.")
+            print(f"Error: '{cleanup_path}' is not a directory.", file=sys.stderr)
             sys.exit(1)
-        do_cleanup(cleanup_path)
-        return
+        sys.exit(do_cleanup(cleanup_path))
 
     if not is_interactive_terminal():
         print(

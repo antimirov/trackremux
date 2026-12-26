@@ -120,9 +120,9 @@ class MediaConverter:
 
         # 2. Build inputs part of the command.
         cmd = ["ffmpeg", "-fflags", "+genpts", "-y"]
-        # Pre-scan enabled tracks to register all necessary inputs.
+        # Pre-scan enabled tracks to register all necessary inputs (including offset main tracks).
         for track in media_file.tracks:
-            if track.enabled and track.source_path:
+            if track.enabled and (track.source_path or abs(track.offset_seconds) > 0.001):
                 get_input_index(track.source_path, track.offset_seconds)
 
         for path, offset in input_files:
@@ -207,6 +207,10 @@ class MediaConverter:
                 tr_id = track.trackremux_id if track.trackremux_id is not None else track.index
                 cmd.extend([f"-metadata:s:s:{subtitle_idx}", f"trackremux_id={tr_id}"])
                 subtitle_idx += 1
+
+        # Preserve embedded attachments/fonts (e.g. TTF/OTF for ASS/SSA subtitles) in MKV outputs
+        if output_path.lower().endswith(".mkv"):
+            cmd.extend(["-map", "0:t?"])
 
         # 4. Codec selection
         cmd.extend(["-c", "copy"])
@@ -445,6 +449,12 @@ class MediaConverter:
                 )
                 if on_process_started:
                     on_process_started(active_process)
+
+                if is_cancelled and is_cancelled():
+                    _stop_process(active_process)
+                    active_process = None
+                    _cleanup_staging()
+                    return False, -1, last_cmd, True
 
                 if active_process.stdout is not None:
                     for line in active_process.stdout:

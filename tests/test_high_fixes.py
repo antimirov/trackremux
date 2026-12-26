@@ -229,7 +229,7 @@ class HighFixesTests(unittest.TestCase):
                 raise OSError(13, "Simulated permission failure")
             return real_rename(src, dst)
 
-        with mock.patch("trackremux.tui.progress.os.rename", side_effect=failing_second_rename), mock.patch(
+        with mock.patch("trackremux.tui.progress.os.replace", side_effect=failing_second_rename), mock.patch(
             "trackremux.tui.progress.shutil.move", side_effect=OSError(13, "Simulated move failure")
         ):
             with self.assertRaises(OSError):

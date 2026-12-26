@@ -67,7 +67,7 @@ class ConverterAndFinalizeFixesTests(unittest.TestCase):
             return real_rename(src, dst)
 
         with (
-            mock.patch("trackremux.tui.progress.os.rename", side_effect=fake_rename),
+            mock.patch("trackremux.tui.progress.os.replace", side_effect=fake_rename),
             mock.patch(
                 "trackremux.tui.progress.shutil.copy2",
                 side_effect=OSError(errno.ENOSPC, "No space left"),
