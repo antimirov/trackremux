@@ -283,9 +283,16 @@ class QueueManager:
 
     def has_pending_task(self, path: str) -> bool:
         """Check if a file is already in the queue (pending or running)."""
+        target = os.path.realpath(path)
         with self.lock:
             for t in self._tasks:
-                if t.media_file_dict.get('path') == path and t.status in ("pending", "running"):
+                task_path = t.media_file_dict.get("path")
+                if (
+                    isinstance(task_path, str)
+                    and task_path
+                    and os.path.realpath(task_path) == target
+                    and t.status in ("pending", "running")
+                ):
                     return True
             return False
 
@@ -294,13 +301,20 @@ class QueueManager:
         with self.lock, self._interprocess_lock():
             self._load_unlocked()
             my_pid = os.getpid()
+            alive_cache: dict[int, bool] = {}
+
+            def _owner_alive(pid: int) -> bool:
+                if pid not in alive_cache:
+                    alive_cache[pid] = self._is_owner_alive(pid)
+                return alive_cache[pid]
+
             for t in self._tasks:
                 if t.status in ("pending", "running"):
                     if (
                         t.status == "running"
                         and not is_task_active_in_process(t.id)
                         and t.owner_pid is not None
-                        and not self._is_owner_alive(t.owner_pid)
+                        and not _owner_alive(t.owner_pid)
                     ):
                         if t.ffmpeg_pid is not None:
                             self._terminate_ffmpeg_pid(t.ffmpeg_pid, t.id)
@@ -315,7 +329,7 @@ class QueueManager:
                         if (
                             t.owner_pid is None
                             or t.owner_pid == my_pid
-                            or not self._is_owner_alive(t.owner_pid)
+                            or not _owner_alive(t.owner_pid)
                         ):
                             t.status = "running"
                             t.owner_pid = my_pid
@@ -350,11 +364,15 @@ class QueueManager:
             return None
 
     def _is_ffmpeg_pid(self, pid: int) -> bool:
-        """Return True only when pid > 0 is an active ffmpeg process."""
+        """Return True only when pid > 0 is an active ffmpeg executable process."""
         if not self._is_pid_running(pid):
             return False
         cmd = self._get_process_command(pid)
-        return cmd is not None and "ffmpeg" in cmd
+        if not cmd:
+            return False
+        first_token = cmd.split()[0]
+        exe_name = os.path.basename(first_token)
+        return exe_name in ("ffmpeg", "ffmpeg.exe")
 
     def _terminate_ffmpeg_pid(self, pid: int, task_id: str) -> None:
         """Safely terminate an orphaned ffmpeg process (never unrelated PIDs)."""
@@ -394,10 +412,17 @@ class QueueManager:
         with self.lock, self._interprocess_lock():
             self._load_unlocked()
             my_pid = os.getpid()
+            alive_cache: dict[int, bool] = {}
+
+            def _owner_alive(pid: int) -> bool:
+                if pid not in alive_cache:
+                    alive_cache[pid] = self._is_owner_alive(pid)
+                return alive_cache[pid]
+
             changed = False
             for t in self._tasks:
                 if t.status == "running" and not is_task_active_in_process(t.id):
-                    if t.owner_pid is None or t.owner_pid == my_pid or not self._is_owner_alive(t.owner_pid):
+                    if t.owner_pid is None or t.owner_pid == my_pid or not _owner_alive(t.owner_pid):
                         if t.ffmpeg_pid is not None:
                             self._terminate_ffmpeg_pid(t.ffmpeg_pid, t.id)
                         logger.info(f"Resetting stale running task {t.id} to pending")
