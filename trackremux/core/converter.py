@@ -163,7 +163,7 @@ class MediaConverter:
 
                 # Persistence fallback: containers like AVI don't support language tags well.
                 # We ensure the title contains the language so our smart inference picks it up on re-probe.
-                title = track.tags.get("title", "")
+                title = track.title
                 if track.language and track.language != "und":
                     lang_label = track.language.upper()
                     if lang_label not in title.upper():
@@ -191,7 +191,7 @@ class MediaConverter:
                     cmd.extend([f"-metadata:s:s:{subtitle_idx}", f"language={track.language}"])
 
                 # Persistence fallback for subtitles
-                title = track.tags.get("title", "")
+                title = track.title
                 if track.language and track.language != "und":
                     lang_label = track.language.upper()
                     if lang_label not in title.upper():
@@ -231,7 +231,7 @@ class MediaConverter:
                 cmd.extend(["-strict", "experimental"])
 
             # Rewrite track title to reflect new codec while keeping language-persistence suffix
-            raw_title = track.tags.get("title", "")
+            raw_title = track.title
             base_title = fallback_title or raw_title
             if raw_title:
                 new_title = re.sub(

@@ -251,7 +251,7 @@ class ProgressView:
         # Get total frames for progress tracking
         self.total_frames = 0
         for t in self.media_file.tracks:
-            if t.codec_type == "video" and t.nb_frames:
+            if t.codec_type == "video" and not t.is_attached_pic and t.nb_frames:
                 self.total_frames = max(self.total_frames, t.nb_frames)
 
         # Save command to history log

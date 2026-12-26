@@ -2,7 +2,7 @@ import copy
 import re
 from collections import defaultdict
 from dataclasses import dataclass, field
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 from .models import MediaFile
 
@@ -39,13 +39,15 @@ class BatchDetector:
     # 3. Ep01 style
     # 4. Anime-style bare episode number (Name 02)
     PATTERNS = [
-        re.compile(r"(.*?)[ ._-]+S(\d+)E(\d+)", re.IGNORECASE),  # Name S01E01
+        re.compile(r"(?:(.*?)[ ._-]+)?S(\d+)[ ._-]*E(\d+)", re.IGNORECASE),  # Name S01E01 / S01.E01
         re.compile(
             r"(.*?)[ ._-]+(\d{1,2})x(\d{1,2})(?!\d)", re.IGNORECASE
         ),  # Name 01x01 (max 2 digits to avoid 1920x1080)
         re.compile(r"(.*?)[ ._-]+Ep?(\d+)", re.IGNORECASE),  # Name Ep01
-        # Anime-style: Name 02 (2-digit number followed by space, bracket, 'Dir', 'v', or end)
-        re.compile(r"(.*?)[ ._-]+(\d{2})(?:[ ._\[v]|Dir|$)", re.IGNORECASE),  # Name 02
+        # Anime-style: Name 02 / Name 105 (2-3 digit number, excluding 4-digit years and 720p)
+        re.compile(
+            r"(.*?)[ ._-]+(\d{2,3})(?!\d|p\b)(?:[ ._\[v]|Dir|$)", re.IGNORECASE
+        ),  # Name 02 / Name 105
     ]
 
     @staticmethod
@@ -110,8 +112,9 @@ class BatchDetector:
                 for pat_idx, pat in enumerate(cls.PATTERNS):
                     m = pat.search(f.filename)
                     if m:
-                        # Normalize series name
-                        series_name = m.group(1).strip().replace(".", " ").replace("_", " ").title()
+                        # Normalize series name (collapse dots, underscores, hyphens, and spaces)
+                        raw_series = m.group(1) or ""
+                        series_name = re.sub(r"[\s._-]+", " ", raw_series).strip().title()
                         # Only patterns 0-1 (S01E01, 01x01) have season in group(2)
                         # Pattern 2 (Ep01) and 3 (anime) have episode number in group(2)
                         if len(m.groups()) >= 2 and pat_idx <= 1:
@@ -119,12 +122,16 @@ class BatchDetector:
                             season = m.group(2)
                             try:
                                 season_num = int(season)
-                                key = f"{series_name} - Season {season_num}"
+                                key = (
+                                    f"{series_name} - Season {season_num}"
+                                    if series_name
+                                    else f"Season {season_num}"
+                                )
                             except Exception:
-                                key = series_name
+                                key = series_name or "Series"
                         else:
                             # Pattern 2 (Ep01) or Pattern 3 (anime) - no season, just series name
-                            key = series_name
+                            key = series_name or "Series"
 
                         if key not in series_groups:
                             series_groups[key] = BatchGroup(name=key, fingerprint=fp)
@@ -155,6 +162,7 @@ class BatchDetector:
         target_file: MediaFile,
         *,
         copy_titles: bool = False,
+        copy_title_positions: Optional[set[tuple[str, int]]] = None,
         copy_external: bool = True,
     ) -> None:
         """
@@ -197,7 +205,12 @@ class BatchDetector:
                 t_track = target_typed_list[pos]
                 t_track.enabled = tmpl.enabled
                 t_track.language = tmpl.language
-                if copy_titles and "title" in tmpl.tags:
+                should_copy_title = (
+                    (ctype, pos) in copy_title_positions
+                    if copy_title_positions is not None
+                    else copy_titles
+                )
+                if should_copy_title and "title" in tmpl.tags:
                     t_track.tags = dict(t_track.tags)
                     t_track.tags["title"] = tmpl.tags["title"]
                 reordered.append(t_track)

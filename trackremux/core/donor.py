@@ -7,6 +7,7 @@ DonorAligner — computes the sync offset between two files using FFmpeg ebur128
                envelopes and a pure-Python sliding MAE search. No extra dependencies.
 """
 
+import math
 import os
 import re
 import subprocess
@@ -163,7 +164,7 @@ class DonorAligner:
                 continue
             if t_val < 0:
                 continue
-            if m_val < cls.SILENCE_FLOOR or m_val != m_val:
+            if not math.isfinite(m_val) or m_val < cls.SILENCE_FLOOR:
                 m_val = cls.SILENCE_FLOOR
             bin_idx = int(round(t_val * cls.SAMPLE_HZ))
             if bin_idx > cls.PROBE_SECS * cls.SAMPLE_HZ + cls.SAMPLE_HZ:

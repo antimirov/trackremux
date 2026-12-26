@@ -210,7 +210,7 @@ class QueueWorker:
             # Reconstruct total frames for progress
             self.total_frames = 0
             for track in media_file.tracks:
-                if track.codec_type == "video" and track.nb_frames:
+                if track.codec_type == "video" and not track.is_attached_pic and track.nb_frames:
                     self.total_frames = max(self.total_frames, track.nb_frames)
 
             if task.output_path:

@@ -525,6 +525,11 @@ def discover_external_tracks(
 
     try:
         for root, dirs, files in os.walk(directory):
+            dirs[:] = [
+                d
+                for d in dirs
+                if not d.startswith((".", "converted_", "temp_")) and d != "@eaDir"
+            ]
             current_depth = root.rstrip(os.sep).count(os.sep)
             if current_depth - root_depth > max_depth:
                 dirs[:] = []
@@ -767,9 +772,10 @@ def apply_track_edits(
                     track.enabled = ext_state[track.index]
 
     if keep is not None:
+        protected = protected_track_ids or set()
         keep_ids = {id(resolve_track(media_file.tracks, sel)) for sel in keep}
         for track in media_file.tracks:
-            if id(track) in keep_ids:
+            if id(track) in keep_ids or id(track) in protected:
                 track.enabled = True
             elif track.codec_type == "video" and not strict_keep:
                 continue
