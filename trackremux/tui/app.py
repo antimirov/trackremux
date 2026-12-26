@@ -204,15 +204,14 @@ class TrackRemuxApp:
                             self.queue_worker.start()
 
                 with self._pending_refreshes_lock:
-                    if self.pending_refreshes:
+                    refresh_fn = getattr(self.current_view, "refresh_metadata", None)
+                    if self.pending_refreshes and callable(refresh_fn):
                         refs = list(self.pending_refreshes)
                         self.pending_refreshes.clear()
                     else:
                         refs = []
-                if refs:
-                    refresh_fn = getattr(self.current_view, "refresh_metadata", None)
-                    if callable(refresh_fn):
-                        refresh_fn(refs)
+                if refs and callable(refresh_fn):
+                    refresh_fn(refs)
 
                 self.current_view.draw()
                 key = self.stdscr.getch()
@@ -229,8 +228,14 @@ class TrackRemuxApp:
         finally:
             curses.mousemask(0)
 
-            # Ensure audio stops when quitting
+            # Ensure audio and any active donor alignment ffmpeg stop when quitting
             MediaPreview.stop()
+            try:
+                from ..core.donor import DonorAligner
+
+                DonorAligner.cancel_active()
+            except Exception:
+                pass
 
             # Stop worker
             if hasattr(self, "queue_worker"):

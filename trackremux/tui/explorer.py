@@ -746,8 +746,12 @@ class FileExplorer:
             self.app.stdscr.refresh()
             return
 
-        if self.selected_idx >= len(sorted_files):
+        if self.selected_idx < 0:
+            self.selected_idx = 0
+        elif self.selected_idx >= len(sorted_files):
             self.selected_idx = max(0, len(sorted_files) - 1)
+        if self.scroll_idx < 0:
+            self.scroll_idx = 0
 
         if self.selected_idx < self.scroll_idx:
             self.scroll_idx = self.selected_idx
@@ -846,8 +850,9 @@ class FileExplorer:
                 is_temp = filename.startswith("temp_")
 
                 # Badge logic moved to background check to avoid UI lag on remote mounts
-                has_converted = self.metadata.get(f"{filename}_has_converted", False)
-                output_path = self.metadata.get(f"{filename}_output_path")
+                with self.metadata_lock:
+                    has_converted = self.metadata.get(f"{filename}_has_converted", False)
+                    output_path = self.metadata.get(f"{filename}_output_path")
 
                 dts_tag = "    "
                 if has_dts:
@@ -855,13 +860,16 @@ class FileExplorer:
 
                     # If this file was already processed, peek into cache or probe it once
                     if has_converted:
-                        if filename in self.dts_badge_cache:
-                            if self.dts_badge_cache[filename]:
+                        with self.metadata_lock:
+                            badge_known = filename in self.dts_badge_cache
+                            badge_val = self.dts_badge_cache.get(filename, False)
+                            if not badge_known:
+                                self.dts_badge_cache[filename] = False
+                        if badge_known:
+                            if badge_val:
                                 dts_tag = f"{highest_hd_audio}>AC3"
                         else:
                             # Not in cache, probe it asynchronously to prevent UI freeze
-                            self.dts_badge_cache[filename] = False  # Default to false while probing
-
                             def _probe_badge(path=output_path, name=filename, tracks=audio_tracks):
                                 if not path or not os.path.exists(path):
                                     return
@@ -888,7 +896,8 @@ class FileExplorer:
                                                 is_t = True
                                                 break
                                     if is_t:
-                                        self.dts_badge_cache[name] = True
+                                        with self.metadata_lock:
+                                            self.dts_badge_cache[name] = True
                                 except Exception:
                                     pass
 
@@ -1039,6 +1048,9 @@ class FileExplorer:
                 err_line = next((ln.strip() for ln in last_err.splitlines() if ln.strip()), last_err)
                 detail = f": {err_line}"
             msg = f" {err_count} file(s) failed to probe{detail}"
+        elif last_err:
+            err_line = next((ln.strip() for ln in last_err.splitlines() if ln.strip()), last_err)
+            msg = f" Probe error: {err_line}"
         else:
             return
 
@@ -1198,11 +1210,11 @@ class FileExplorer:
         elif key == curses.KEY_PPAGE:  # Page Up
             self.selected_idx = max(0, self.selected_idx - list_height)
         elif key == curses.KEY_NPAGE:  # Page Down
-            self.selected_idx = min(len(sorted_files) - 1, self.selected_idx + list_height)
+            self.selected_idx = max(0, min(len(sorted_files) - 1, self.selected_idx + list_height))
         elif key == curses.KEY_HOME:
             self.selected_idx = 0
         elif key == curses.KEY_END:
-            self.selected_idx = len(sorted_files) - 1
+            self.selected_idx = max(0, len(sorted_files) - 1)
         elif key == curses.KEY_MOUSE:
             if not self.app.mouse_enabled:
                 return
@@ -1294,6 +1306,8 @@ class FileExplorer:
                 pass
         elif key == KEY_ENTER:  # Enter
             if sorted_files:
+                if not (0 <= self.selected_idx < len(sorted_files)):
+                    self.selected_idx = max(0, len(sorted_files) - 1)
                 filename = sorted_files[self.selected_idx]
                 file_path = os.path.join(self.path, filename)
                 if filename in self.dirs:
