@@ -60,14 +60,15 @@ def resolve_batch_output_path(
     if output_mode == OutputMode.OVERWRITE:
         return str(media_file.path)
 
-    dir_name = os.path.basename(os.path.normpath(batch_source_dir))
+    abs_batch_dir = os.path.abspath(batch_source_dir)
+    dir_name = os.path.basename(abs_batch_dir) or "root"
     base_name = os.path.splitext(media_file.filename)[0]
     out_filename = f"{base_name}.mkv"
 
     if output_mode == OutputMode.LOCAL:
         out_dir = os.path.join(os.getcwd(), f"converted_{dir_name}")
     else:  # REMOTE
-        parent_dir = os.path.dirname(os.path.normpath(batch_source_dir))
+        parent_dir = os.path.dirname(abs_batch_dir)
         out_dir = os.path.join(parent_dir, f"converted_{dir_name}")
 
     if create_dir:
@@ -96,31 +97,59 @@ def atomic_finalize(staging_path: str, final_path: str, output_mode: OutputMode)
     On EXDEV (cross-volume), copies into a temp file in the destination directory
     and atomically replaces final_path, avoiding partial overwrites.
     """
-    if os.path.isdir(final_path) and not os.path.islink(final_path):
+    if os.path.isdir(final_path):
         raise IsADirectoryError(f"Output path is a directory: {final_path}")
     if os.path.realpath(staging_path) == os.path.realpath(final_path):
         raise ValueError(f"Staging path and final path are identical: {final_path}")
 
+    retryable_errnos = {
+        errno.EINVAL,
+        errno.EBUSY,
+        errno.EIO,
+        errno.EAGAIN,
+        getattr(errno, "ESTALE", -1),
+        getattr(errno, "ETIMEDOUT", -1),
+    }
+
+    def _fsync_dir(dir_path: str) -> None:
+        if not hasattr(os, "O_RDONLY"):
+            return
+        try:
+            fd = os.open(dir_path, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        except OSError:
+            pass
+
     def robust_move(src: str, dst: str) -> None:
-        """Try to move src to dst with retries for busy/locked files."""
+        """Try to move src to dst with retries for busy/transient I/O errors."""
         max_tries = 5
+        dst_dir = os.path.dirname(os.path.abspath(dst))
         for i in range(max_tries):
             try:
-                os.rename(src, dst)
+                os.replace(src, dst)
+                _fsync_dir(dst_dir)
                 return
             except OSError as e:
-                if e.errno in (errno.EINVAL, errno.EBUSY) and i < max_tries - 1:
-                    time.sleep(1.0 * (i + 1))
+                if e.errno in retryable_errnos and i < max_tries - 1:
+                    time.sleep(0.5 * (i + 1))
                     continue
                 if e.errno == errno.EXDEV:
-                    dst_dir = os.path.dirname(os.path.abspath(dst))
                     tmp_dst = os.path.join(
                         dst_dir, f".{os.path.basename(dst)}.{os.getpid()}.{uuid4().hex[:8]}.part"
                     )
                     replaced = False
                     try:
                         shutil.copy2(src, tmp_dst)
+                        try:
+                            with open(tmp_dst, "rb") as tf:
+                                os.fsync(tf.fileno())
+                        except OSError:
+                            pass
                         os.replace(tmp_dst, dst)
+                        _fsync_dir(dst_dir)
                         replaced = True
                         try:
                             os.remove(src)
@@ -128,7 +157,7 @@ def atomic_finalize(staging_path: str, final_path: str, output_mode: OutputMode)
                             pass
                         return
                     finally:
-                        if not replaced and os.path.exists(tmp_dst):
+                        if not replaced and os.path.lexists(tmp_dst):
                             try:
                                 os.remove(tmp_dst)
                             except OSError:
@@ -146,7 +175,7 @@ def atomic_finalize(staging_path: str, final_path: str, output_mode: OutputMode)
 
     try:
         robust_move(staging_path, final_path)
-    except Exception:
+    except Exception as orig_err:
         # Roll back original from trash if final move fails so user never loses source file
         if trash_path and os.path.lexists(trash_path):
             if os.path.lexists(final_path):
@@ -157,12 +186,15 @@ def atomic_finalize(staging_path: str, final_path: str, output_mode: OutputMode)
             if not os.path.lexists(final_path):
                 try:
                     robust_move(trash_path, final_path)
-                except Exception:
-                    pass
+                except Exception as rb_err:
+                    raise RuntimeError(
+                        f"Finalization failed ({orig_err}) and rollback failed ({rb_err}); "
+                        f"original file preserved at {trash_path}"
+                    ) from orig_err
         raise
 
     # Auto-delete trash — the swap succeeded so the original is no longer needed
-    if trash_path and os.path.exists(trash_path):
+    if trash_path and os.path.lexists(trash_path):
         try:
             os.remove(trash_path)
         except OSError:

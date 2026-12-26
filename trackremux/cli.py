@@ -10,6 +10,7 @@ profile management, persistent queue execution, and cleanup.
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
 import shlex
@@ -258,7 +259,14 @@ def find_cleanup_targets(root: str) -> tuple[list[dict[str, Any]], int]:
         # Protect active/in-progress staging directories by removing only empty ones.
         if dir_name == STAGING_DIR and has_entries:
             return
-        target_dirs.append({"path": full, "size": size, "files": files_found})
+        target_dirs.append(
+            {
+                "path": full,
+                "size": size,
+                "files": files_found,
+                "is_staging": dir_name == STAGING_DIR,
+            }
+        )
         total_bytes += size
 
     root_name = os.path.basename(os.path.normpath(abs_root))
@@ -291,12 +299,15 @@ def run_cleanup(root: str, *, as_json: bool = False) -> int:
         print(f"Found {len(target_dirs)} {noun} ({size_mb:.1f} MB). Cleaning up...")
 
     removed = 0
+    skipped = 0
     results: list[dict[str, Any]] = []
     for entry in target_dirs:
         path = str(entry["path"])
         sz = int(entry["size"])
         files = list(entry["files"])
+        is_staging = bool(entry.get("is_staging", False))
         error: Optional[str] = None
+        was_skipped = False
         try:
             if not as_json:
                 print(f"  Removing: {path}  ({sz / 1024 / 1024:.1f} MB)")
@@ -304,8 +315,19 @@ def run_cleanup(root: str, *, as_json: bool = False) -> int:
                     print(f"    - {f}")
                 if len(files) > 5:
                     print(f"    - ... and {len(files) - 5} more files")
-            shutil.rmtree(path)
-            removed += 1
+            if is_staging:
+                try:
+                    os.rmdir(path)
+                    removed += 1
+                except OSError as rmdir_exc:
+                    if rmdir_exc.errno in (errno.ENOTEMPTY, errno.EEXIST):
+                        was_skipped = True
+                        skipped += 1
+                    else:
+                        raise
+            else:
+                shutil.rmtree(path)
+                removed += 1
         except Exception as exc:
             error = str(exc)
             print(f"  Error removing {path}: {exc}", file=sys.stderr)
@@ -314,7 +336,8 @@ def run_cleanup(root: str, *, as_json: bool = False) -> int:
                 "path": path,
                 "size_bytes": sz,
                 "file_count": len(files),
-                "removed": error is None,
+                "removed": error is None and not was_skipped,
+                "skipped": was_skipped,
                 "error": error,
             }
         )
@@ -335,7 +358,7 @@ def run_cleanup(root: str, *, as_json: bool = False) -> int:
             f"\nDone. {removed}/{len(target_dirs)} directories removed "
             f"({freed_bytes / 1024 / 1024:.1f} MB freed)."
         )
-    return 0 if removed == len(target_dirs) else 1
+    return 0 if (removed + skipped) == len(target_dirs) else 1
 
 
 def _resolve_config_path(raw_config: Optional[str], *, must_exist: bool) -> str:
@@ -796,7 +819,7 @@ def _cmd_remux(args: argparse.Namespace) -> int:
 
         if args.output is not None:
             output_path = os.path.abspath(args.output)
-            if os.path.isdir(output_path) and not os.path.islink(output_path):
+            if os.path.isdir(output_path):
                 raise ValueError(f"Output path is a directory: '{output_path}'.")
             if os.path.realpath(output_path) == os.path.realpath(media.path):
                 raise ValueError(
@@ -809,7 +832,7 @@ def _cmd_remux(args: argparse.Namespace) -> int:
         else:
             output_path = resolve_output_path(media, output_mode)
 
-        if os.path.isdir(output_path) and not os.path.islink(output_path):
+        if os.path.isdir(output_path):
             raise ValueError(f"Output path is a directory: '{output_path}'.")
         norm_out = os.path.realpath(output_path)
         if norm_out in seen_outputs:
@@ -917,7 +940,19 @@ def _cmd_remux(args: argparse.Namespace) -> int:
         entry["command_shell"] = shlex.join(last_cmd)
 
         if success:
-            atomic_finalize(staging_path, output_path, output_mode)
+            try:
+                atomic_finalize(staging_path, output_path, output_mode)
+            except Exception as fin_exc:
+                failed = True
+                entry["status"] = "failed"
+                entry["error"] = str(fin_exc)
+                try:
+                    if os.path.lexists(staging_path):
+                        os.remove(staging_path)
+                except OSError:
+                    pass
+                results.append(entry)
+                continue
             save_command(last_cmd, media.path, output_path)
             try:
                 final_size = os.path.getsize(output_path)
