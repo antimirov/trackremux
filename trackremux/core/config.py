@@ -138,13 +138,22 @@ class AppConfig:
                     enabled_audio_by_lang[norm_lang].append(t)
 
             from .converter import MediaConverter
-            for _lang, tracks in enabled_audio_by_lang.items():
-                has_default_ac3 = any(
-                    t.codec_name.lower() == "ac3" and t.is_default for t in tracks
+            for lang_code, tracks in enabled_audio_by_lang.items():
+                if lang_code == "und":
+                    continue
+                has_ac3_compat = any(
+                    t.codec_name.lower() in ("ac3", "eac3")
+                    and not t.is_commentary
+                    and not t.is_description
+                    for t in tracks
                 )
-                if has_default_ac3:
+                if has_ac3_compat:
                     for t in tracks:
-                        if t.codec_name.lower() in MediaConverter.HD_CODECS:
+                        if (
+                            t.codec_name.lower() in MediaConverter.HD_CODECS
+                            and not t.is_commentary
+                            and not t.is_description
+                        ):
                             states[id(t)] = False
         return states
 

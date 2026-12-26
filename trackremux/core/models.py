@@ -1,3 +1,4 @@
+import math
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import List, Optional
@@ -41,6 +42,14 @@ class Track:
     offset_seconds: float = 0.0  # Sync offset for donor tracks (applied via -itsoffset)
     trackremux_id: Optional[int] = None  # Unique ID for the output file metadata
 
+    def __post_init__(self) -> None:
+        if self.index < 0:
+            raise ValueError(f"Track.index must be >= 0, got {self.index}")
+        if self.channels is not None and self.channels < 0:
+            raise ValueError(f"Track.channels must be >= 0, got {self.channels}")
+        if not math.isfinite(self.offset_seconds):
+            raise ValueError(f"Track.offset_seconds must be finite, got {self.offset_seconds}")
+
     @property
     def is_commentary(self) -> bool:
         """True if the track is a commentary (based on title or disposition)."""
@@ -74,8 +83,11 @@ class Track:
     @property
     def is_dts_hd_ma(self) -> bool:
         """True when the track is DTS-HD Master Audio (not plain DTS)."""
+        codec = self.codec_name.lower()
+        if codec == "dts-hd":
+            return not self.profile or "MA" in self.profile.upper()
         return (
-            self.codec_name.lower() == "dts"
+            codec == "dts"
             and bool(self.profile)
             and "DTS-HD MA" in (self.profile or "")
         )
@@ -135,6 +147,12 @@ class MediaFile:
     size_bytes: int = 0
     tracks: List[Track] = field(default_factory=list)
     probe_error: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.duration) or self.duration < 0:
+            raise ValueError(f"MediaFile.duration must be finite and >= 0, got {self.duration}")
+        if self.size_bytes < 0:
+            raise ValueError(f"MediaFile.size_bytes must be >= 0, got {self.size_bytes}")
 
     @property
     def video_tracks(self) -> List[Track]:
