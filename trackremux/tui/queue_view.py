@@ -27,8 +27,18 @@ class QueueView:
         else:
             self.qm.reload_if_changed()
         self.tasks = self.qm.get_tasks()
-        if self.selected_idx >= len(self.tasks) and len(self.tasks) > 0:
-            self.selected_idx = len(self.tasks) - 1
+        if not self.tasks:
+            self.selected_idx = 0
+            self.scroll_idx = 0
+        else:
+            if self.selected_idx < 0:
+                self.selected_idx = 0
+            elif self.selected_idx >= len(self.tasks):
+                self.selected_idx = len(self.tasks) - 1
+            if self.scroll_idx < 0:
+                self.scroll_idx = 0
+            elif self.scroll_idx >= len(self.tasks):
+                self.scroll_idx = max(0, len(self.tasks) - 1)
 
     def _format_row_parts(self, task, *, include_size: bool) -> dict[str, str]:
         try:
@@ -232,9 +242,13 @@ class QueueView:
             self.scroll_idx = max(0, self.scroll_idx - list_height)
         elif key == curses.KEY_NPAGE:
             self.status_message = ""
-            list_height = max(1, self.app.stdscr.getmaxyx()[0] - 6)
-            self.selected_idx = min(len(self.tasks) - 1, self.selected_idx + list_height)
-            self.scroll_idx = min(max(0, len(self.tasks) - list_height), self.scroll_idx + list_height)
+            if not self.tasks:
+                self.selected_idx = 0
+                self.scroll_idx = 0
+            else:
+                list_height = max(1, self.app.stdscr.getmaxyx()[0] - 6)
+                self.selected_idx = max(0, min(len(self.tasks) - 1, self.selected_idx + list_height))
+                self.scroll_idx = min(max(0, len(self.tasks) - list_height), self.scroll_idx + list_height)
         elif key == ord(' '):
             self.status_message = ""
             if self.worker.is_running():
@@ -243,7 +257,7 @@ class QueueView:
                 self.worker.start()
         elif key in (ord('d'), ord('D')):
             self.status_message = ""
-            if self.tasks:
+            if 0 <= self.selected_idx < len(self.tasks):
                 task = self.tasks[self.selected_idx]
                 if task.status != "running":
                     self.qm.remove_task(task.id)

@@ -314,17 +314,18 @@ class HighFixesTests(unittest.TestCase):
         with mock.patch("threading.Thread"):
             ed = TrackEditor(DummyApp(), media)
 
-        # Language change triggers _has_changes()
-        main_t1.language = "jpn"
+        # Language change triggers _has_changes() (mutate editor's deep-copied tracks)
+        ed_t0, ed_t1, ed_donor = ed.media_file.tracks
+        ed_t1.language = "jpn"
         self.assertTrue(ed._has_changes())
 
         # Toggle & reorder & discard cleanly restores both index=1 tracks without collision
-        donor_t1.enabled = False
-        ed.media_file.tracks = [main_t0, donor_t1, main_t1]
+        ed_donor.enabled = False
+        ed.media_file.tracks = [ed_t0, ed_donor, ed_t1]
         ed._restore_initial_state()
         self.assertFalse(ed._has_changes())
         self.assertEqual([t.language for t in ed.media_file.tracks], ["eng", "ukr"] if len(ed.media_file.tracks) == 2 else [None, "eng", "ukr"])
-        self.assertTrue(donor_t1.enabled)
+        self.assertTrue(ed_donor.enabled)
 
 
 if __name__ == "__main__":

@@ -90,6 +90,8 @@ class BatchSelectorView:
             if self.selected_idx < len(batches) - 1:
                 self.selected_idx += 1
         elif key == KEY_ENTER and batches:
+            if not (0 <= self.selected_idx < len(batches)):
+                self.selected_idx = max(0, len(batches) - 1)
             batch = batches[self.selected_idx]
             media_file = copy.deepcopy(batch.files[0])
 

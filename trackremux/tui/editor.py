@@ -1,3 +1,4 @@
+import copy
 import curses
 import os
 import re
@@ -97,8 +98,8 @@ class TrackEditor:
         self.app = app
         self._needs_verify = False
         if hasattr(file_path_or_media, "path"):  # It's a MediaFile
-            # Verify mini-hash off the UI thread in _background_init so slow SMB mounts never freeze draw/input
-            self.media_file = file_path_or_media
+            # Deep-copy so editor edits and external track scans never mutate explorer/scanner caches
+            self.media_file = copy.deepcopy(file_path_or_media)
             self.file_path = self.media_file.path
             self._needs_verify = True
         else:
@@ -145,6 +146,8 @@ class TrackEditor:
         self._donor_track_list: list = []  # audio tracks from donor
         self._donor_track_sel: set[int] = set()  # selected donor track indices
         self._donor_track_cursor = 0  # cursor in track picker
+        self._donor_lock = threading.Lock()
+        self._donor_gen = 0
 
         base_name = os.path.splitext(self.media_file.filename)[0]
         source_dir = os.path.dirname(os.path.abspath(self.file_path))
@@ -449,9 +452,15 @@ class TrackEditor:
                                     t.language = guessed_lang
 
                                 with self._tracks_lock:
-                                    self.media_file.tracks.append(t)
-                                    if self._user_modified:
-                                        self.initial_state.append(self._track_state_tuple(t))
+                                    dup = any(
+                                        existing.source_path == t.source_path
+                                        and existing.index == t.index
+                                        for existing in self.media_file.tracks
+                                    )
+                                    if not dup:
+                                        self.media_file.tracks.append(t)
+                                        if self._user_modified:
+                                            self.initial_state.append(self._track_state_tuple(t))
                     except Exception:
                         pass
         except Exception:
@@ -463,19 +472,16 @@ class TrackEditor:
 
         try:
             existing_media = MediaProbe.probe_cached(self.output_name)
-            # Match streams greedily by type and language
-            # We assume order is preserved (source stream #1 comes before #2)
-            matched_indices = []
-
-            # Reset all tracks to disabled first if an existing file exists
-            # so we only enable what's in it. EXCEPT VIDEO which is always enabled.
+            # Compute desired enabled states and donor additions locally before applying atomically
             with self._tracks_lock:
                 if self._user_modified:
                     return
-                for track in self.media_file.tracks:
-                    if track.codec_type != "video":
-                        track.enabled = False
                 source_tracks = list(self.media_file.tracks)
+
+            matched_indices = []
+            enabled_ids: set[int] = {id(t) for t in source_tracks if t.codec_type == "video"}
+            new_donors: list = []
+            want_convert_audio = False
 
             for ex in existing_media.tracks:
                 if self._user_modified:
@@ -486,20 +492,21 @@ class TrackEditor:
                     try:
                         src_idx = int(lower_tags["trackremux_id"])
                         matched_in_source = False
-                        with self._tracks_lock:
-                            for src in source_tracks:
-                                src_cmp_id = src.trackremux_id if src.trackremux_id is not None else src.index
-                                if src_cmp_id == src_idx:
-                                    src.enabled = True
-                                    matched_indices.append(src.index)
-                                    matched_in_source = True
-                                    if (
-                                        src.codec_type == "audio"
-                                        and src.codec_name.lower() in MediaConverter.HD_CODECS
-                                        and ex.codec_name.lower() in ("ac3", "eac3")
-                                    ):
-                                        self.convert_audio = True
-                                    break
+                        for src in source_tracks:
+                            src_cmp_id = (
+                                src.trackremux_id if src.trackremux_id is not None else src.index
+                            )
+                            if src_cmp_id == src_idx:
+                                enabled_ids.add(id(src))
+                                matched_indices.append(src.index)
+                                matched_in_source = True
+                                if (
+                                    src.codec_type == "audio"
+                                    and src.codec_name.lower() in MediaConverter.HD_CODECS
+                                    and ex.codec_name.lower() in ("ac3", "eac3")
+                                ):
+                                    want_convert_audio = True
+                                break
 
                         if not matched_in_source:
                             new_donor = ex
@@ -507,55 +514,61 @@ class TrackEditor:
                             new_donor.offset_seconds = 0.0
                             new_donor.trackremux_id = src_idx
                             new_donor.enabled = True
-
-                            with self._tracks_lock:
-                                if self._user_modified:
-                                    return
-                                insert_idx = len(self.media_file.tracks)
-                                for i, track in enumerate(reversed(self.media_file.tracks)):
-                                    if track.codec_type == new_donor.codec_type:
-                                        insert_idx = len(self.media_file.tracks) - i
-                                        break
-                                self.media_file.tracks.insert(insert_idx, new_donor)
+                            new_donors.append(new_donor)
 
                         continue
                     except ValueError:
                         pass
 
                 # 2. Fallback heuristic match for older converted files without the tag
-                with self._tracks_lock:
-                    for src in source_tracks:
-                        if src.index in matched_indices:
-                            continue
+                for src in source_tracks:
+                    if src.index in matched_indices:
+                        continue
 
-                        codec_match = src.codec_name == ex.codec_name
-                        if not codec_match and src.codec_type == "audio" and ex.codec_type == "audio":
-                            if (
-                                src.codec_name.lower() in MediaConverter.HD_CODECS
-                                and ex.codec_name.lower() in ("ac3", "eac3")
-                            ):
-                                codec_match = True
+                    codec_match = src.codec_name == ex.codec_name
+                    if not codec_match and src.codec_type == "audio" and ex.codec_type == "audio":
+                        if (
+                            src.codec_name.lower() in MediaConverter.HD_CODECS
+                            and ex.codec_name.lower() in ("ac3", "eac3")
+                        ):
+                            codec_match = True
+
+                    if (
+                        src.codec_type == ex.codec_type
+                        and src.language == ex.language
+                        and codec_match
+                    ):
+                        if src.codec_type == "audio" and src.channels and ex.channels:
+                            if src.channels != ex.channels:
+                                continue
+
+                        enabled_ids.add(id(src))
+                        matched_indices.append(src.index)
 
                         if (
-                            src.codec_type == ex.codec_type
-                            and src.language == ex.language
-                            and codec_match
+                            src.codec_type == "audio"
+                            and src.codec_name.lower() in MediaConverter.HD_CODECS
+                            and ex.codec_name.lower() in ("ac3", "eac3")
                         ):
-                            if src.codec_type == "audio" and src.channels and ex.channels:
-                                if src.channels != ex.channels:
-                                    continue
+                            want_convert_audio = True
 
-                            src.enabled = True
-                            matched_indices.append(src.index)
+                        break
 
-                            if (
-                                src.codec_type == "audio"
-                                and src.codec_name.lower() in MediaConverter.HD_CODECS
-                                and ex.codec_name.lower() in ("ac3", "eac3")
-                            ):
-                                self.convert_audio = True
-
+            with self._tracks_lock:
+                if self._user_modified:
+                    return
+                for track in self.media_file.tracks:
+                    if track.codec_type != "video":
+                        track.enabled = id(track) in enabled_ids
+                for new_donor in new_donors:
+                    insert_idx = len(self.media_file.tracks)
+                    for i, track in enumerate(reversed(self.media_file.tracks)):
+                        if track.codec_type == new_donor.codec_type:
+                            insert_idx = len(self.media_file.tracks) - i
                             break
+                    self.media_file.tracks.insert(insert_idx, new_donor)
+                if want_convert_audio:
+                    self.convert_audio = True
 
             size_str = format_size(os.path.getsize(self.output_name) / 1024 / 1024)
             self.status_message = f" Found existing output ({size_str}). Auto-restored selection. "
@@ -822,8 +835,6 @@ class TrackEditor:
             safe_addstr(self.app.stdscr, my + 2, mx + max(0, (mw - len(msg2)) // 2), msg2[:mw], curses.color_pair(3))
             safe_addstr(self.app.stdscr, my + 3, mx + max(0, (mw - len(msg3)) // 2), msg3[:mw], curses.color_pair(3) | curses.A_BOLD)
 
-        self.app.stdscr.refresh()
-
         # Subtitle Preview Overlay
         if self.previewing_subs and self.preview_lines:
             mw, mh, my, mx = clamp_modal(height, width, 80, 30)
@@ -849,6 +860,8 @@ class TrackEditor:
             safe_addstr(
                 self.app.stdscr, my + mh - 1, mx + max(0, (mw - len(footer)) // 2), footer[:mw], curses.color_pair(3)
             )
+
+        self.app.stdscr.refresh()
 
     def _build_footer(self, width):
         """Single source of truth for TrackEditor footer text and mouse hitboxes."""
@@ -1227,7 +1240,15 @@ class TrackEditor:
                 self.status_message = " Error: This file is already in the queue! "
                 return
             else:
-                qm.add_task(self.media_file, self.app.settings.output_mode, self.convert_audio)
+                local_cwd = (
+                    os.getcwd() if self.app.settings.output_mode == OutputMode.LOCAL else None
+                )
+                qm.add_task(
+                    self.media_file,
+                    self.app.settings.output_mode,
+                    self.convert_audio,
+                    local_cwd=local_cwd,
+                )
                 self.status_message = " Added to Queue! Processing in background. "
 
         # Auto-start worker if it's not running
@@ -1315,7 +1336,13 @@ class TrackEditor:
                 self.showing_output_dialog = False
                 return
 
-            if self.app.queue_manager.has_pending_task(self.media_file.path):
+            if self.batch_group is not None:
+                all_queued = all(
+                    self.app.queue_manager.has_pending_task(f.path) for f in self.batch_group.files
+                )
+            else:
+                all_queued = self.app.queue_manager.has_pending_task(self.media_file.path)
+            if all_queued:
                 self.status_message = " Error: This file is already in the queue! "
                 self.showing_output_dialog = False
                 return
@@ -1802,12 +1829,15 @@ class TrackEditor:
         elif self._donor_sel >= self._donor_scroll + list_visible:
             self._donor_scroll = self._donor_sel - list_visible + 1
 
+        with self._donor_lock:
+            donor_snapshot = [list(item) for item in self._donor_list]
+
         for i in range(list_visible):
             idx = i + self._donor_scroll
-            if idx >= len(self._donor_list) or 3 + i >= mh - 1:
+            if idx >= len(donor_snapshot) or 3 + i >= mh - 1:
                 break
 
-            item = self._donor_list[idx]
+            item = donor_snapshot[idx]
             dpath, dpct = item[0], item[1]
             conf = item[2] if len(item) > 2 else None
 
@@ -1828,9 +1858,18 @@ class TrackEditor:
         footer = "  [ENTER] Confirm donor  [P] Preview  [Q/ESC] Cancel"
         safe_addstr(self.app.stdscr, my + mh - 1, mx, footer[:mw], curses.A_DIM)
 
+    def _cancel_donor_work(self):
+        """Invalidate any in-flight donor alignment threads and terminate active ffmpeg."""
+        with self._donor_lock:
+            self._donor_gen += 1
+        self._donor_computing = False
+        self._donor_bulk_computing = False
+        DonorAligner.cancel_active()
+
     def _handle_donor_overlay(self, key):
         """Key handler for Donor File Picker."""
         if key in (KEY_ESC, KEY_Q_LOWER, KEY_Q_UPPER):
+            self._cancel_donor_work()
             self.showing_donor_overlay = False
             return
         if self._donor_computing or getattr(self, "_donor_bulk_computing", False):
@@ -1853,8 +1892,12 @@ class TrackEditor:
                     self.status_message = " Target track no longer available. "
                     return
                 target_stream = self.media_file.tracks[self._donor_target_idx].index
+            with self._donor_lock:
+                self._donor_gen += 1
+                gen = self._donor_gen
+                items_snapshot = list(self._donor_list)
             self._donor_bulk_computing = True
-            total = len(self._donor_list)
+            total = len(items_snapshot)
             self._donor_bulk_progress = (0, total)
 
             def _run_bulk_analysis():
@@ -1862,7 +1905,9 @@ class TrackEditor:
                     media_a = self.media_file
                     env_a = DonorAligner._extract_envelope(media_a.path, target_stream)
 
-                    for i, item in enumerate(list(self._donor_list)):
+                    for i, item in enumerate(items_snapshot):
+                        if gen != self._donor_gen:
+                            return
                         dpath, _dpct, conf, _off = item
                         if conf is not None:
                             self._donor_bulk_progress = (i + 1, total)
@@ -1873,31 +1918,45 @@ class TrackEditor:
                             o, c = DonorAligner.align_best_track(
                                 media_a.path, target_stream, dpath, media_b.tracks, env_a=env_a
                             )
-                            item[2] = c
-                            item[3] = o
+                            if gen != self._donor_gen:
+                                return
+                            with self._donor_lock:
+                                item[2] = c
+                                item[3] = o
                         except Exception:
-                            item[2] = 0.0
+                            if gen != self._donor_gen:
+                                return
+                            with self._donor_lock:
+                                item[2] = 0.0
 
                         self._donor_bulk_progress = (i + 1, total)
 
-                    self._donor_list.sort(
-                        key=lambda x: (x[2] if x[2] is not None else -1.0, x[1]),
-                        reverse=True,
-                    )
-                    self._donor_sel = 0
-                    self._donor_scroll = 0
+                    if gen == self._donor_gen:
+                        with self._donor_lock:
+                            self._donor_list.sort(
+                                key=lambda x: (x[2] if x[2] is not None else -1.0, x[1]),
+                                reverse=True,
+                            )
+                        self._donor_sel = 0
+                        self._donor_scroll = 0
                 finally:
-                    self._donor_bulk_computing = False
+                    if gen == self._donor_gen:
+                        self._donor_bulk_computing = False
 
             threading.Thread(target=_run_bulk_analysis, daemon=True).start()
 
         elif key == KEY_ENTER:
             if not self._donor_list:
                 return
-            item = self._donor_list[self._donor_sel]
-            donor_path = item[0]
-            cached_conf = item[2]
-            cached_offset = item[3]
+            with self._donor_lock:
+                if not (0 <= self._donor_sel < len(self._donor_list)):
+                    return
+                item = self._donor_list[self._donor_sel]
+                donor_path = item[0]
+                cached_conf = item[2]
+                cached_offset = item[3]
+                self._donor_gen += 1
+                gen = self._donor_gen
             with self._tracks_lock:
                 if not (0 <= self._donor_target_idx < len(self.media_file.tracks)):
                     self.status_message = " Target track no longer available. "
@@ -1917,28 +1976,35 @@ class TrackEditor:
                 try:
                     media_a = self.media_file
                     media_b = MediaProbe.probe_cached(donor_path)
+                    if gen != self._donor_gen:
+                        return
 
                     if cached_conf is None:
                         off, conf = DonorAligner.align_best_track(
                             media_a.path, target_stream, donor_path, media_b.tracks
                         )
+                        if gen != self._donor_gen:
+                            return
                         self._donor_offset = off
                         self._donor_confidence = conf
                         # Write back onto the captured item, never live cursor _donor_sel
-                        item[2] = conf
-                        item[3] = off
+                        with self._donor_lock:
+                            item[2] = conf
+                            item[3] = off
 
                     self._donor_track_list = [t for t in media_b.tracks if t.codec_type == "audio"]
                     self._donor_track_sel = set()
                     self._donor_track_cursor = 0
                     ok = True
                 except Exception as exc:
-                    self.status_message = f" Donor probe/align failed: {exc} "
+                    if gen == self._donor_gen:
+                        self.status_message = f" Donor probe/align failed: {exc} "
                 finally:
-                    self._donor_computing = False
-                    if ok and self.showing_donor_overlay:
-                        self.showing_donor_overlay = False
-                        self.showing_donor_track_picker = True
+                    if gen == self._donor_gen:
+                        self._donor_computing = False
+                        if ok and self.showing_donor_overlay:
+                            self.showing_donor_overlay = False
+                            self.showing_donor_track_picker = True
 
             threading.Thread(target=_run_alignment, daemon=True).start()
 
@@ -2006,18 +2072,23 @@ class TrackEditor:
         elif key == curses.KEY_DOWN and self._donor_track_cursor < len(self._donor_track_list) - 1:
             self._donor_track_cursor += 1
         elif key == KEY_SPACE:
-            # Toggle selection
+            # Toggle selection (guard against empty donor track list)
             idx = self._donor_track_cursor
+            if not self._donor_track_list or not (0 <= idx < len(self._donor_track_list)):
+                return
             if idx in self._donor_track_sel:
                 self._donor_track_sel.discard(idx)
             else:
                 self._donor_track_sel.add(idx)
         elif key == KEY_ENTER:
-            if not self._donor_track_sel:
+            valid_sel = [
+                i for i in sorted(self._donor_track_sel) if 0 <= i < len(self._donor_track_list)
+            ]
+            if not valid_sel:
                 self.status_message = " No tracks selected. Use SPACE to select. "
                 return
             imported = 0
-            for i in sorted(self._donor_track_sel):
+            for i in valid_sel:
                 src_track = self._donor_track_list[i]
                 src_track.source_path = self._donor_chosen_path
                 src_track.offset_seconds = self._donor_offset
