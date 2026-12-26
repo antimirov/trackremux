@@ -41,6 +41,7 @@ from .core.library import (
     import_donor_tracks,
     media_to_dict,
     normalize_language_code,
+    resolve_track,
     scan_media_path,
     summarize_remux_plan,
 )
@@ -197,6 +198,8 @@ def _parse_int_csv(raw: Optional[str]) -> Optional[list[int]]:
     parts = _parse_csv(raw)
     if parts is None:
         return None
+    if not parts:
+        raise ValueError("Expected at least one integer stream index, got empty value.")
     values: list[int] = []
     for part in parts:
         if not part.isdigit():
@@ -711,6 +714,20 @@ def _cmd_remux(args: argparse.Namespace) -> int:
             config=cfg,
             enable_external=args.enable_external,
         )
+        edited_title_positions: set[tuple[str, int]] = set()
+        if set_title:
+            internal_by_type: dict[str, list[Track]] = {"video": [], "audio": [], "subtitle": []}
+            for t in template_media.tracks:
+                if t.source_path is None and t.codec_type in internal_by_type:
+                    internal_by_type[t.codec_type].append(t)
+            pos_by_id: dict[int, tuple[str, int]] = {}
+            for ctype, trs in internal_by_type.items():
+                for pos, tr in enumerate(sorted(trs, key=lambda x: x.index)):
+                    pos_by_id[id(tr)] = (ctype, pos)
+            for selector, _ in set_title:
+                tr = resolve_track(template_media.tracks, selector)
+                if id(tr) in pos_by_id:
+                    edited_title_positions.add(pos_by_id[id(tr)])
         prepared.append(template_media)
         for path in files[1:]:
             target = MediaProbe.probe_cached(path, force=args.force)
@@ -725,7 +742,7 @@ def _cmd_remux(args: argparse.Namespace) -> int:
             BatchDetector.apply_template(
                 template_media,
                 target,
-                copy_titles=bool(set_title),
+                copy_title_positions=edited_title_positions,
                 copy_external=False,
             )
             if args.enable_external:
@@ -970,7 +987,7 @@ def _cmd_profile(args: argparse.Namespace) -> int:
             print(f"  discard_commentaries: {cfg.discard_commentaries}")
             print(f"  discard_descriptions: {cfg.discard_descriptions}")
             print(f"  discard_sdh:          {cfg.discard_sdh}")
-        return 0
+        return 1 if cfg.load_error else 0
 
     if action == "set":
         cfg = AppConfig.load(config_path)

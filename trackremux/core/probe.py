@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import subprocess
 from typing import Optional
@@ -136,14 +137,15 @@ class MediaProbe:
                     track.bit_rate = est
                     track.bit_rate_is_estimated = True
 
-            # Fallback for nb_frames if missing in container
-            if track.codec_type == "video" and not track.nb_frames:
+            # Fallback for nb_frames if missing in container (skip attached cover art)
+            if track.codec_type == "video" and not track.is_attached_pic and not track.nb_frames:
                 fps_str = s.get("avg_frame_rate", "0/1")
                 try:
                     num, den = map(int, fps_str.split("/"))
                     if den > 0:
                         fps = num / den
-                        track.nb_frames = int(media_file.duration * fps)
+                        if 0 < fps <= 1000 and math.isfinite(media_file.duration) and media_file.duration >= 0:
+                            track.nb_frames = int(media_file.duration * fps)
                 except Exception:
                     pass
 
